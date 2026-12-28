@@ -1,4 +1,4 @@
-# CLI Usage (Yunjue Agent)
+# CLI Usage (Kat Agent)
 
 This document explains how to run the interactive CLI and how to configure it.
 
@@ -28,7 +28,7 @@ If `SKILLS_DIR` is set to a path that does not exist, the CLI will create it aut
 
 ## What the CLI is for
 
-**Yunjue Agent streamlines the path from expertise to action. By simply providing a `SKILL.md`—as we believe high-level experience remains a human-driven asset—the agent autonomously generates the necessary tools to execute those skills. Experience the seamless transformation of documented knowledge into functional automation.**
+**Kat Agent streamlines the path from expertise to action. By simply providing a `SKILL.md`—as we believe high-level experience remains a human-driven asset—the agent autonomously generates the necessary tools to execute those skills. Experience the seamless transformation of documented knowledge into functional automation.**
 
 In other words:
 

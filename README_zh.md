@@ -1,16 +1,16 @@
 
 <div align="center">
-<img src="docs/assets/logo.jpeg" width="45%" alt="Yunjue Tech" />
+<img src="docs/assets/logo.jpeg" width="45%" alt="Kat Tech" />
 </div>
 
 
 <div align="center">
 
-[![BLOG](https://img.shields.io/badge/Blog-4285F4?style=for-the-badge&logo=google-chrome&logoColor=white)](https://www.yunjuetech.com/en)
-[![Project HomePage](https://img.shields.io/badge/Project%20HomePage-00A86B?style=for-the-badge&logo=google-chrome&logoColor=white)](https://www.yunjuetech.com/Yunjue-Agent/)
-[![GITHUB](https://img.shields.io/badge/Github-24292F?style=for-the-badge&logo=github&logoColor=white)](https://github.com/YunjueTech/Yunjue-Agent)
-[![Paper](https://img.shields.io/badge/Paper-De2c33?style=for-the-badge&logo=adobe-acrobat-reader&logoColor=white)](tech_report/YunjueAgentTechReport.pdf)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Dataset-blue?style=for-the-badge)](https://huggingface.co/datasets/YunjueTech/Yunjue-Agent-Traces)
+[![BLOG](https://img.shields.io/badge/Blog-4285F4?style=for-the-badge&logo=google-chrome&logoColor=white)](https://www.kattech.com/en)
+[![Project HomePage](https://img.shields.io/badge/Project%20HomePage-00A86B?style=for-the-badge&logo=google-chrome&logoColor=white)](https://www.kattech.com/Kat-Agent/)
+[![GITHUB](https://img.shields.io/badge/Github-24292F?style=for-the-badge&logo=github&logoColor=white)](https://github.com/KatTech/Kat-Agent)
+[![Paper](https://img.shields.io/badge/Paper-De2c33?style=for-the-badge&logo=adobe-acrobat-reader&logoColor=white)](tech_report/KatAgentTechReport.pdf)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Dataset-blue?style=for-the-badge)](https://huggingface.co/datasets/KatTech/Kat-Agent-Traces)
 
 </div>
 
@@ -28,17 +28,17 @@
 
 ---
 
-本仓库是 **Yunjue Agent**（云玦智能体）的官方实现。云玦科技（Yunjue Technology）是一家致力于构建**自进化 AGI（通用人工智能）和穿戴式设备的前沿科技公司。我们是一群不知疲倦的探索者，成员汇聚自顶尖 AI 实验室和工程团队。我们不满足于“静态”的大模型——即那些在训练完成瞬间参数矩阵就被冻结的模型。我们坚信，真正的智能不在于存储了多少过去的知识，而在于面对未知的未来时，具备适应、学习和创造工具**的能力。
+本仓库是 **Kat Agent**（云玦智能体）的官方实现。云玦科技（Kat Technology）是一家致力于构建**自进化 AGI（通用人工智能）和穿戴式设备的前沿科技公司。我们是一群不知疲倦的探索者，成员汇聚自顶尖 AI 实验室和工程团队。我们不满足于“静态”的大模型——即那些在训练完成瞬间参数矩阵就被冻结的模型。我们坚信，真正的智能不在于存储了多少过去的知识，而在于面对未知的未来时，具备适应、学习和创造工具**的能力。
 
-我们欢迎各方交流。无论是融资咨询、技术探讨，还是希望加入我们的团队，请通过 qiweizhen@yunjuetech.com 联系我们。
+我们欢迎各方交流。无论是融资咨询、技术探讨，还是希望加入我们的团队，请通过 qiweizhen@kattech.com 联系我们。
 
 ## 📰 新闻与动态
 
-* **[2026-01-26]** 🎉 **首次发布**：我们开源了 **Yunjue Agent** 框架！
-* **[2026-01-31]** 📦 **数据发布**：我们发布了在 **5 个数据集**（**HLE**, **DeepSearchQA**, **FinSearchComp (T2&T3)**, **xbench-ScienceQA** 和 **xbench-DeepSearch**）**zero-start settings** 下的系统日志：[Google Drive](https://drive.google.com/drive/folders/1mL5PqKZwOUVIP-UYg0bZr11fotpZmcqb?usp=sharing)。新增访问方式：[Huggingface Dataset](https://huggingface.co/datasets/YunjueTech/Yunjue-Agent-Traces)支持一键导入执行轨迹分析。
+* **[2026-01-26]** 🎉 **首次发布**：我们开源了 **Kat Agent** 框架！
+* **[2026-01-31]** 📦 **数据发布**：我们发布了在 **5 个数据集**（**HLE**, **DeepSearchQA**, **FinSearchComp (T2&T3)**, **xbench-ScienceQA** 和 **xbench-DeepSearch**）**zero-start settings** 下的系统日志：[Google Drive](https://drive.google.com/drive/folders/1mL5PqKZwOUVIP-UYg0bZr11fotpZmcqb?usp=sharing)。新增访问方式：[Huggingface Dataset](https://huggingface.co/datasets/KatTech/Kat-Agent-Traces)支持一键导入执行轨迹分析。
 * **[2026-01-31]** ✨ **复现与评测更新**：我们整理了评测脚本与复现流程（见下方 [复现结果](#-复现结果) 小节）。
-* **[2026-02-08]** 📄 **技术报告更新**: 我们更新了技术报告，增加更多系统性能、成本以及 Evolutionary generality loss (EGL) 的理论与实验分析。您可以从 [arXiv](https://arxiv.org/abs/2601.18226) 或 [本地 PDF](tech_report/YunjueAgentTechReport.pdf) 获取。
-* **[2026-02-11]** 🔀 **复现分支更新**：我们已将复现流程迁移到独立稳定分支：[reproduce](https://github.com/YunjueTech/Yunjue-Agent/tree/reproduce)。
+* **[2026-02-08]** 📄 **技术报告更新**: 我们更新了技术报告，增加更多系统性能、成本以及 Evolutionary generality loss (EGL) 的理论与实验分析。您可以从 [arXiv](https://arxiv.org/abs/2601.18226) 或 [本地 PDF](tech_report/KatAgentTechReport.pdf) 获取。
+* **[2026-02-11]** 🔀 **复现分支更新**：我们已将复现流程迁移到独立稳定分支：[reproduce](https://github.com/KatTech/Kat-Agent/tree/reproduce)。
 * **[2026-02-11]** 🎬 **Demo 发布**：我们新增了两个 Demo（Web Demo 和 CLI Skill Demo），见下方 [Demo 快速开始](#-demo-快速开始) 小节。
 
 ---
@@ -55,7 +55,7 @@
 
 ```bash
 # 1. 克隆并设置
-git clone https://github.com/YunjueTech/Yunjue-Agent.git && cd Yunjue-Agent
+git clone https://github.com/KatTech/Kat-Agent.git && cd Kat-Agent
 
 chmod +x install.sh
 
@@ -77,9 +77,9 @@ source .venv/bin/activate
 
 ### 🧪 复现结果
 
-- 我们已将复现迁移到稳定分支以保证可复现性：[reproduce](https://github.com/YunjueTech/Yunjue-Agent/tree/reproduce)
+- 我们已将复现迁移到稳定分支以保证可复现性：[reproduce](https://github.com/KatTech/Kat-Agent/tree/reproduce)
 - 详细复现指南请参考该分支。
-- **系统轨迹**：我们在 [Hugging Face](https://huggingface.co/datasets/YunjueTech/Yunjue-Agent-Traces) 上提供了完整的系统轨迹供分析。
+- **系统轨迹**：我们在 [Hugging Face](https://huggingface.co/datasets/KatTech/Kat-Agent-Traces) 上提供了完整的系统轨迹供分析。
 
 ### 🎬 Demo 快速开始
 
@@ -87,7 +87,7 @@ source .venv/bin/activate
 
 #### Web Demo
 
-我们提供了一个可由开发者自行部署的 Web Demo，用于展示 Yunjue Agent 的工具自进化能力与执行过程。第一个 Demo 展示 Agent 如何进行工具分解，并创建工具来从互联网搜索与抓取 PDF；第二个 Demo 展示了通过复用已有工具来搜索美股信息的能力。
+我们提供了一个可由开发者自行部署的 Web Demo，用于展示 Kat Agent 的工具自进化能力与执行过程。第一个 Demo 展示 Agent 如何进行工具分解，并创建工具来从互联网搜索与抓取 PDF；第二个 Demo 展示了通过复用已有工具来搜索美股信息的能力。
 
 ```bash
 source .venv/bin/activate
@@ -100,7 +100,7 @@ uvicorn web_demo.app:app --app-dir . --port 8000
 
 #### CLI Skill Demo
 
-Yunjue Agent 简化了从经验到执行的路径。你只需提供一份 `SKILL.md`（我们认为高层经验仍然是由人驱动的重要资产），Agent 就会自主生成执行这些技能所需的工具。让文档化知识无缝转化为可执行自动化。
+Kat Agent 简化了从经验到执行的路径。你只需提供一份 `SKILL.md`（我们认为高层经验仍然是由人驱动的重要资产），Agent 就会自主生成执行这些技能所需的工具。让文档化知识无缝转化为可执行自动化。
 
 ```bash
 source .venv/bin/activate
@@ -112,11 +112,11 @@ python -m cli.cli
 
 ---
 
-## 🤖 什么是 Yunjue Agent?
+## 🤖 什么是 Kat Agent?
 
 传统的 Agent 系统通常在开放环境中表现挣扎，因为任务分布不断变化且缺乏外部监督。它们依赖静态工具集或离线训练，滞后于环境动态，导致系统的能力边界僵化且未知。为了解决这个问题，我们提出了 **原位自进化（In-Situ Self-Evolving）** 范式。
 
-这种方法将连续的任务交互视为持续的经验流，使系统能够在没有真实标签的情况下，将短期执行反馈提炼为长期的、可复用的能力。在此框架内，我们将 **工具进化** 视为能力扩展的关键路径，因为它提供了可验证的二元反馈信号。基于此框架，我们开发了 **Yunjue Agent**，这是一个能够迭代合成、优化和复用工具以应对新挑战的系统。
+这种方法将连续的任务交互视为持续的经验流，使系统能够在没有真实标签的情况下，将短期执行反馈提炼为长期的、可复用的能力。在此框架内，我们将 **工具进化** 视为能力扩展的关键路径，因为它提供了可验证的二元反馈信号。基于此框架，我们开发了 **Kat Agent**，这是一个能够迭代合成、优化和复用工具以应对新挑战的系统。
 
 为了优化进化效率，我们进一步引入了 **并行批量进化** 策略。在零起点设置下对五个不同基准进行的实证评估表明，该系统显著优于专有基线模型。此外，补充的热启动评估证实，积累的通用知识可以无缝迁移到新领域。最后，我们提出了一种监控进化收敛的新指标，其功能类似于传统优化中的训练损失。我们开源了代码库、系统轨迹和进化后的工具，以促进对弹性、自进化智能的未来研究。
 
@@ -137,7 +137,7 @@ python -m cli.cli
 
 ## 📈 基准测试表现
 
-我们在 **HLE**、**DeepSearchQA**、**FinSearchComp (T2&T3)**、**xbench-ScienceQA** 和 **xbench-DeepSearch** 等一系列基准测试中对 Yunjue Agent 进行了评测，并取得了 SOTA 结果。
+我们在 **HLE**、**DeepSearchQA**、**FinSearchComp (T2&T3)**、**xbench-ScienceQA** 和 **xbench-DeepSearch** 等一系列基准测试中对 Kat Agent 进行了评测，并取得了 SOTA 结果。
 
 <img width="100%" alt="主要结果图表" src="docs/assets/main_results.jpeg" />
 
@@ -145,7 +145,7 @@ python -m cli.cli
 
 ## Star 趋势
 
-[![Star History Chart](https://api.star-history.com/svg?repos=YunjueTech/Yunjue-Agent&type=date&legend=top-left)](https://www.star-history.com/)
+[![Star History Chart](https://api.star-history.com/svg?repos=KatTech/Kat-Agent&type=date&legend=top-left)](https://www.star-history.com/)
 
 ---
 

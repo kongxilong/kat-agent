@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Yunjue Tech
+# Copyright (c) 2026 Kat Tech
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
@@ -114,7 +114,7 @@ def create_app(event_source: EventSource = graph_event_stream) -> FastAPI:
 
     @app.get("/favicon.ico", include_in_schema=False)
     async def favicon() -> FileResponse:
-        icon_file = ICONS_DIR / "yunjue.svg"
+        icon_file = ICONS_DIR / "kat.svg"
         if not icon_file.exists():
             raise HTTPException(status_code=404, detail="favicon not found")
         return FileResponse(icon_file, media_type="image/svg+xml")

@@ -19,7 +19,7 @@ graph = build_graph().compile()
 main()
  └─ _init_input_support / _suppress_console_logging   # 终端编码、日志、Tab补全
  └─ _load_existing_config → 读 conf.yaml               # 模型/模式/技能目录配置
- └─ _print_banner                                      # Yunjue CLI 横幅
+ └─ _print_banner                                      # Kat CLI 横幅
  └─ 交互判断 sys.stdin.isatty():
       ├─ 选 skills_dir → _ensure_skills_dir_exists → _persist_skills_dir
       ├─ 内部工具s(skills_dir)                        # 扫描所有 SKILL.md

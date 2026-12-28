@@ -567,7 +567,7 @@ def _select_mode(default: str = DEFAULT_MODE) -> str:
 def _compose_banner_box(config: Dict[str, Any], skills_dir: Optional[Path] = None, mode: Optional[str] = None, allowed_skills: Optional[List[Skill]] = None, colorize: bool = True) -> List[str]:
     version = _get_cli_version()
     model = _get_primary_model_name(config)
-    lines = ["Yunjue Tech", f"model: {model}"]
+    lines = ["Kat Tech", f"model: {model}"]
     if skills_dir is not None:
         lines.append(f"skills: {skills_dir}")
     if mode is not None:
@@ -580,7 +580,7 @@ def _compose_banner_box(config: Dict[str, Any], skills_dir: Optional[Path] = Non
         padding = " " * (width - len(line))
         box.append(f"| {line}{padding} |")
     box.append(f"+{'-' * (width + 2)}+")
-    header = _color(f"Yunjue CLI v{version}", _Ansi.CYAN) if colorize else f"Yunjue CLI v{version}"
+    header = _color(f"Kat CLI v{version}", _Ansi.CYAN) if colorize else f"Kat CLI v{version}"
     return [header] + box + [""]
 
 def _menu_select_list(title: str, options: List[str], banner_box_lines: Optional[List[str]] = None) -> int:
@@ -794,11 +794,11 @@ def _print_banner(config: Dict[str, Any]) -> None:
     version = _get_cli_version()
     model = _get_primary_model_name(config)
     lines = [
-        "Yunjue Tech",
+        "Kat Tech",
         f"model: {model}",
     ]
     width = max(len(line) for line in lines)
-    print(_color(f"Yunjue CLI v{version}", _Ansi.CYAN))
+    print(_color(f"Kat CLI v{version}", _Ansi.CYAN))
     print(f"+{'-' * (width + 2)}+")
     for line in lines:
         padding = " " * (width - len(line))
