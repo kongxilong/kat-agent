@@ -1,0 +1,169 @@
+# Copyright (c) 2026 Kat Tech
+# SPDX-License-Identifier: Apache-2.0
+"""端到端编排：把四大责任块装配成一条客服问答链路。
+
+流程：
+  意图路由(规则/缓存/小模型) -> 闲聊/转人工直接返回
+                            -> QA：多轮改写 -> 读取分层记忆 -> 通用 ReAct Harness
+                               (动态 Top-K skills/tools/memory，CRAG 工具按需自反思)
+                            -> 写回会话轮次、长期记忆、语义缓存。
+
+同时保持通用性：若不需要客服路由，可直接用 AgentRuntime + 任意 skills/tools 跑别的用途。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from .config import AgenticConfig
+from .harness import AgentRuntime, Skill, ToolRegistry, load_skills, render_transcript
+from .knowledge import (
+    CRAGReflector,
+    HybridRetriever,
+    KnowledgeIngestor,
+    register_knowledge_tools,
+)
+from .llm import ChatModel, create_chat_model
+from .memory import MemoryManager
+from .router import IntentRouter, QueryRewriter, RouteDecision, SemanticCache
+from .storage import LocalStore
+
+
+@dataclass
+class PipelineResponse:
+    query: str
+    answer: str
+    intent: str
+    route_reason: str
+    rewritten_query: str
+    cache_hit: str = ""
+    selected_skills: list[str] = field(default_factory=list)
+    selected_tools: list[str] = field(default_factory=list)
+    transcripts: str = ""
+    latency_ms: float = 0.0
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+class AgenticPipeline:
+    def __init__(
+        self,
+        cfg: AgenticConfig | None = None,
+        *,
+        store: LocalStore | None = None,
+        llm: ChatModel | None = None,
+        skills: list[Skill] | None = None,
+        extra_tools: bool = True,
+    ):
+        self.cfg = cfg or AgenticConfig.load()
+        self.store = store or LocalStore(self.cfg.db_path, dim=self.cfg.embed_dim)
+        self.llm = llm or create_chat_model(self.cfg.llm)
+        self.skills = skills if skills is not None else load_skills(self.cfg.skills_dir)
+
+        self.ingestor = KnowledgeIngestor(self.cfg, self.store, llm=self.llm)
+        self.retriever = HybridRetriever(self.cfg, self.store)
+        self.crag = CRAGReflector(self.cfg, self.retriever, llm=self.llm)
+        self.cache = SemanticCache(self.cfg, self.store)
+        self.rewriter = QueryRewriter(self.cfg, self.llm)
+        self.router = IntentRouter(self.cfg, self.cache, self.rewriter, self.llm)
+        self.memory = MemoryManager(self.cfg, self.store)
+
+        self.registry = ToolRegistry(self.cfg, self.store)
+        register_knowledge_tools(
+            self.registry, ingestor=self.ingestor, retriever=self.retriever, crag=self.crag
+        )
+        if extra_tools:
+            self._register_default_tools()
+        self.runtime = AgentRuntime(self.cfg, self.registry, self.llm, self.skills)
+
+    def _register_default_tools(self) -> None:
+        """演示用业务工具：订单查询与转工单，展示「注册 tools 即扩展能力」。"""
+        orders = {
+            "ORD1001": {"status": "已发货", "amount": 299, "eta": "2 天内送达"},
+            "ORD1002": {"status": "待付款", "amount": 128, "eta": ""},
+        }
+
+        def query_order(order_id: str) -> dict[str, Any]:
+            return orders.get(order_id, {"error": f"未找到订单 {order_id}"})
+
+        def create_ticket(question: str, user_id: str = "default") -> dict[str, Any]:
+            tid = f"T{int(time.time() * 1000) % 100000000}"
+            self.store.add_turn("handoff_queue", "user", f"[{user_id}] {question}",
+                                meta={"ticket_id": tid})
+            return {"ticket_id": tid, "status": "已创建人工工单", "question": question}
+
+        self.registry.register(
+            "query_order", "根据订单号查询订单状态与物流信息。", query_order,
+            keywords=["订单", "物流", "发货", "快递"],
+        )
+        self.registry.register(
+            "create_ticket", "为无法自动解决的问题创建人工客服工单。", create_ticket,
+            keywords=["工单", "人工", "投诉"],
+        )
+
+    def handle(
+        self,
+        query: str,
+        *,
+        conversation_id: str = "default",
+        user_id: str = "default",
+        dept: str | None = None,
+        use_cache: bool = True,
+        remember: bool = True,
+    ) -> PipelineResponse:
+        t0 = time.perf_counter()
+        history = self.memory.short_term(conversation_id)
+        decision: RouteDecision = self.router.route(query, history, use_cache=use_cache)
+
+        # 闲聊 / 转人工：轻量应答，不调用复杂 Agent
+        if decision.intent == "chitchat":
+            answer = "您好，我是 Kat 智能客服，有什么可以帮您？"
+        elif decision.intent == "handoff":
+            ticket = self.registry.call("create_ticket", {"question": query, "user_id": user_id})
+            answer = f"已为您转接人工客服，工单号：{ticket.get('ticket_id')}，请稍候。"
+        elif decision.cache_hit is not None:
+            answer = decision.cache_hit.answer
+        else:
+            ctx = self.memory.build_context(conversation_id, user_id=user_id, current_query=query)
+            run = self.runtime.run(
+                decision.rewritten_query,
+                history=ctx["history"],
+                memories=ctx["memories"],
+                base_prompt=(
+                    "你是企业内部知识答疑与智能客服助手。优先依据知识库与已注册工具作答，"
+                    "回答简洁、有依据；无法确认时说明并可建议转人工。"
+                    + (f"\n[历史摘要] {ctx['summary']}" if ctx["summary"] else "")
+                ),
+            )
+            answer = run.answer
+            if use_cache and answer and not answer.startswith('{"error"'):
+                self.cache.put(decision.rewritten_query, answer)
+            if remember and answer:
+                self.memory.remember(
+                    f"用户咨询：{query[:80]}", user_id=user_id,
+                    conversation_id=conversation_id, kind="episode", importance=0.3,
+                )
+            self.store.add_turn(
+                conversation_id, "assistant", answer,
+                intent=decision.intent, rewritten_query=decision.rewritten_query,
+                meta={"skills": run.selected_skills, "tools": run.selected_tools},
+            )
+
+        cache_hit = decision.cache_hit.level if decision.cache_hit else ""
+        self.store.add_turn(
+            conversation_id, "user", query, intent=decision.intent,
+            rewritten_query=decision.rewritten_query, cache_hit=cache_hit,
+            latency_ms=(time.perf_counter() - t0) * 1000,
+        )
+        return PipelineResponse(
+            query=query,
+            answer=answer,
+            intent=decision.intent,
+            route_reason=decision.reason,
+            rewritten_query=decision.rewritten_query,
+            cache_hit=cache_hit,
+            latency_ms=(time.perf_counter() - t0) * 1000,
+            meta={"dept": dept, "user_id": user_id, "conversation_id": conversation_id},
+        )

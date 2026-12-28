@@ -1,0 +1,404 @@
+# Copyright (c) 2026 Kat Tech
+# SPDX-License-Identifier: Apache-2.0
+"""单 SQLite 存储：Redis mock（KV/TTL/语义缓存）+ MySQL mock（业务表）+ 混合检索索引。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+import numpy as np
+import sqlite_vec
+
+from .schema import ddl
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def normalize_query(text: str) -> str:
+    return "".join(text.lower().split())
+
+
+def query_hash(text: str) -> str:
+    return hashlib.sha256(normalize_query(text).encode("utf-8")).hexdigest()
+
+
+class LocalStore:
+    """线程内使用的本地存储；支持 with 语句自动关闭。"""
+
+    def __init__(self, db_path: str | Path, dim: int = 512):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.dim = dim
+        self.conn = sqlite3.connect(str(self.db_path))
+        self.conn.row_factory = sqlite3.Row
+        self.conn.enable_load_extension(True)
+        sqlite_vec.load(self.conn)
+        self.conn.enable_load_extension(False)
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.executescript(ddl(dim))
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> "LocalStore":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+    # ---------- Redis mock：精准 KV 缓存 ----------
+    def cache_get(self, key: str) -> str | None:
+        row = self.conn.execute(
+            "SELECT value, expires_at FROM cache_kv WHERE cache_key = ?", (key,)
+        ).fetchone()
+        if row is None:
+            return None
+        if row["expires_at"] < time.time():
+            self.conn.execute("DELETE FROM cache_kv WHERE cache_key = ?", (key,))
+            self.conn.commit()
+            return None
+        return row["value"]
+
+    def cache_set(self, key: str, value: str, ttl: int = 1800) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO cache_kv (cache_key, value, expires_at, created_at) VALUES (?, ?, ?, ?)",
+            (key, value, time.time() + ttl, now_iso()),
+        )
+        self.conn.commit()
+
+    def cache_delete(self, key: str) -> None:
+        self.conn.execute("DELETE FROM cache_kv WHERE cache_key = ?", (key,))
+        self.conn.commit()
+
+    def cache_clear(self) -> None:
+        self.conn.executescript(
+            "DELETE FROM cache_kv; DELETE FROM cache_vec; DELETE FROM cache_vec_meta;"
+        )
+        self.conn.commit()
+
+    # ---------- Redis mock：向量语义缓存 ----------
+    def semantic_cache_lookup(
+        self, query: str, query_vec: np.ndarray, threshold: float = 0.92
+    ) -> dict[str, Any] | None:
+        blob = sqlite_vec.serialize_float32(np.asarray(query_vec, dtype=np.float32))
+        rows = self.conn.execute(
+            """SELECT m.id, m.query, m.answer, m.hits_json, m.expires_at, v.distance
+               FROM cache_vec v JOIN cache_vec_meta m ON m.id = v.id
+               WHERE v.embedding MATCH ? AND k = 10 ORDER BY v.distance""",
+            (blob,),
+        ).fetchall()
+        now = time.time()
+        for r in rows:
+            if r["expires_at"] < now:
+                continue
+            # 归一化向量：L2^2 = 2 - 2*cos
+            sim = 1.0 - float(r["distance"]) ** 2 / 2.0
+            if sim >= threshold:
+                return {
+                    "id": r["id"],
+                    "query": r["query"],
+                    "answer": r["answer"],
+                    "hits": json.loads(r["hits_json"] or "[]"),
+                    "similarity": round(sim, 4),
+                }
+        return None
+
+    def semantic_cache_put(
+        self, query: str, query_vec: np.ndarray, answer: str, ttl: int = 1800,
+        hits: list[dict[str, Any]] | None = None,
+    ) -> int:
+        blob = sqlite_vec.serialize_float32(np.asarray(query_vec, dtype=np.float32))
+        cur = self.conn.execute(
+            """INSERT INTO cache_vec_meta (query, query_hash, answer, hits_json, expires_at, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                query,
+                query_hash(query),
+                answer,
+                json.dumps(hits or [], ensure_ascii=False),
+                time.time() + ttl,
+                now_iso(),
+            ),
+        )
+        cid = cur.lastrowid
+        self.conn.execute(
+            "INSERT INTO cache_vec (id, embedding) VALUES (?, ?)", (cid, blob)
+        )
+        self.conn.commit()
+        return cid
+
+    def semantic_cache_cleanup(self) -> int:
+        expired = [
+            r[0]
+            for r in self.conn.execute(
+                "SELECT id FROM cache_vec_meta WHERE expires_at < ?", (time.time(),)
+            )
+        ]
+        for cid in expired:
+            self.conn.execute("DELETE FROM cache_vec WHERE id = ?", (cid,))
+            self.conn.execute("DELETE FROM cache_vec_meta WHERE id = ?", (cid,))
+        self.conn.commit()
+        return len(expired)
+
+    # ---------- MySQL mock：会话与轮次 ----------
+    def upsert_conversation(self, conv_id: str, user_id: str = "default", title: str = "") -> None:
+        ts = now_iso()
+        self.conn.execute(
+            """INSERT INTO conversations (id, user_id, title, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at""",
+            (conv_id, user_id, title, ts, ts),
+        )
+        self.conn.commit()
+
+    def get_conversation(self, conv_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM conversations WHERE id = ?", (conv_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def add_turn(
+        self,
+        conversation_id: str,
+        role: str,
+        content: str,
+        *,
+        intent: str = "",
+        rewritten_query: str = "",
+        cache_hit: str = "",
+        latency_ms: float = 0.0,
+        meta: dict[str, Any] | None = None,
+    ) -> int:
+        self.upsert_conversation(conversation_id)
+        cur = self.conn.execute(
+            """INSERT INTO turns (conversation_id, role, content, intent, rewritten_query,
+               cache_hit, latency_ms, meta_json, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                conversation_id, role, content, intent, rewritten_query, cache_hit,
+                latency_ms, json.dumps(meta or {}, ensure_ascii=False), now_iso(),
+            ),
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def get_turns(
+        self, conversation_id: str, limit: int | None = None, role: str | None = None
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM turns WHERE conversation_id = ?"
+        params: list[Any] = [conversation_id]
+        if role:
+            sql += " AND role = ?"
+            params.append(role)
+        sql += " ORDER BY id"
+        if limit:
+            sql += " DESC LIMIT ?"
+            params.append(limit)
+        rows = self.conn.execute(sql, params).fetchall()
+        result = [dict(r) for r in rows]
+        return list(reversed(result)) if limit else result
+
+    # ---------- MySQL mock：知识文档与切片 ----------
+    def upsert_document(
+        self,
+        doc_id: str,
+        *,
+        title: str = "",
+        source: str = "",
+        owner_dept: str = "",
+        acl: list[str] | None = None,
+        lang: str = "",
+        content_hash: str = "",
+    ) -> None:
+        ts = now_iso()
+        self.conn.execute(
+            """INSERT INTO documents (doc_id, title, source, owner_dept, acl_json, lang,
+               content_hash, status, version, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)
+               ON CONFLICT(doc_id) DO UPDATE SET
+                 title=excluded.title, source=excluded.source, owner_dept=excluded.owner_dept,
+                 acl_json=excluded.acl_json, lang=excluded.lang,
+                 content_hash=excluded.content_hash, version=documents.version+1,
+                 updated_at=excluded.updated_at""",
+            (
+                doc_id, title, source, owner_dept,
+                json.dumps(acl or [], ensure_ascii=False), lang, content_hash, ts, ts,
+            ),
+        )
+        self.conn.commit()
+
+    def get_document(self, doc_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_documents(self, dept: str | None = None) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM documents ORDER BY updated_at DESC").fetchall()
+        docs = [dict(r) for r in rows]
+        if dept:
+            docs = [d for d in docs if dept in json.loads(d["acl_json"] or "[]") or d["owner_dept"] == dept]
+        return docs
+
+    def delete_document(self, doc_id: str) -> None:
+        ids = [
+            r[0]
+            for r in self.conn.execute(
+                "SELECT chunk_id FROM doc_chunks WHERE doc_id = ?", (doc_id,)
+            )
+        ]
+        for cid in ids:
+            self.conn.execute("DELETE FROM chunk_fts WHERE chunk_id = ?", (cid,))
+            self.conn.execute("DELETE FROM chunk_vec WHERE chunk_id = ?", (cid,))
+        self.conn.execute("DELETE FROM doc_chunks WHERE doc_id = ?", (doc_id,))
+        self.conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
+        self.conn.commit()
+
+    def add_chunks(
+        self, chunks: Iterable[dict[str, Any]], vectors: np.ndarray
+    ) -> None:
+        items = list(chunks)
+        for i, ch in enumerate(items):
+            cid = ch["chunk_id"]
+            self.conn.execute(
+                """INSERT OR REPLACE INTO doc_chunks
+                   (chunk_id, doc_id, seq, text, level, parent_chunk_id, fts_tokens, meta_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    cid, ch["doc_id"], ch["seq"], ch["text"], ch.get("level", 1),
+                    ch.get("parent_chunk_id", ""), ch.get("fts_tokens", ""),
+                    json.dumps(ch.get("meta") or {}, ensure_ascii=False),
+                ),
+            )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO chunk_fts (chunk_id, doc_id, fts_tokens) VALUES (?, ?, ?)",
+                (cid, ch["doc_id"], ch.get("fts_tokens", "")),
+            )
+            self.conn.execute(
+                "INSERT OR REPLACE INTO chunk_vec (chunk_id, embedding) VALUES (?, ?)",
+                (cid, sqlite_vec.serialize_float32(np.asarray(vectors[i], dtype=np.float32))),
+            )
+        self.conn.commit()
+
+    def get_chunks(self, chunk_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        ids = list(chunk_ids)
+        if not ids:
+            return {}
+        rows = self.conn.execute(
+            "SELECT * FROM doc_chunks WHERE chunk_id IN (%s)" % ",".join("?" * len(ids)), ids
+        ).fetchall()
+        return {r["chunk_id"]: dict(r) for r in rows}
+
+    def get_parent_chunk(self, chunk_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM doc_chunks WHERE chunk_id = ?", (chunk_id,)
+        ).fetchone()
+        if not row or not row["parent_chunk_id"]:
+            return None
+        parent = self.conn.execute(
+            "SELECT * FROM doc_chunks WHERE chunk_id = ?", (row["parent_chunk_id"],)
+        ).fetchone()
+        return dict(parent) if parent else None
+
+    # ---------- MySQL mock：任务 / 记忆 / 日志 ----------
+    def start_job(self, job_id: str, mode: str) -> None:
+        self.conn.execute(
+            """INSERT INTO ingest_jobs (job_id, mode, status, started_at)
+               VALUES (?, ?, 'running', ?)""",
+            (job_id, mode, now_iso()),
+        )
+        self.conn.commit()
+
+    def finish_job(
+        self, job_id: str, *, added: int = 0, updated: int = 0, deleted: int = 0,
+        error: str = "", status: str = "done",
+    ) -> None:
+        self.conn.execute(
+            """UPDATE ingest_jobs SET status=?, docs_added=?, docs_updated=?,
+               docs_deleted=?, error=?, finished_at=? WHERE job_id=?""",
+            (status, added, updated, deleted, error, now_iso(), job_id),
+        )
+        self.conn.commit()
+
+    def upsert_memory(self, mem: dict[str, Any]) -> None:
+        self.conn.execute(
+            """INSERT INTO memories (memory_id, user_id, conversation_id, content, kind,
+               importance, stability, difficulty, elapsed_days, last_review_at,
+               next_review_at, repetition, retrievability, source, meta_json, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(memory_id) DO UPDATE SET
+                 content=excluded.content, importance=excluded.importance,
+                 stability=excluded.stability, difficulty=excluded.difficulty,
+                 elapsed_days=excluded.elapsed_days, last_review_at=excluded.last_review_at,
+                 next_review_at=excluded.next_review_at, repetition=excluded.repetition,
+                 retrievability=excluded.retrievability""",
+            (
+                mem["memory_id"], mem.get("user_id", "default"),
+                mem.get("conversation_id", ""), mem["content"],
+                mem.get("kind", "fact"), mem.get("importance", 0.5),
+                mem.get("stability", 1.0), mem.get("difficulty", 0.3),
+                mem.get("elapsed_days", 0.0), mem.get("last_review_at", now_iso()),
+                mem.get("next_review_at", now_iso()), mem.get("repetition", 0),
+                mem.get("retrievability", 1.0), mem.get("source", ""),
+                json.dumps(mem.get("meta") or {}, ensure_ascii=False),
+                mem.get("created_at", now_iso()),
+            ),
+        )
+        self.conn.commit()
+
+    def list_memories(
+        self, user_id: str = "default", min_retrievability: float = 0.0,
+        kind: str | None = None,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM memories WHERE user_id = ? AND retrievability >= ?"
+        params: list[Any] = [user_id, min_retrievability]
+        if kind:
+            sql += " AND kind = ?"
+            params.append(kind)
+        sql += " ORDER BY retrievability DESC, importance DESC"
+        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
+    def delete_memory(self, memory_id: str) -> None:
+        self.conn.execute("DELETE FROM memories WHERE memory_id = ?", (memory_id,))
+        self.conn.commit()
+
+    def log_maintenance(self, action: str, affected: int = 0, details: dict[str, Any] | None = None) -> None:
+        self.conn.execute(
+            "INSERT INTO maintenance_log (action, affected, details_json, created_at) VALUES (?, ?, ?, ?)",
+            (action, affected, json.dumps(details or {}, ensure_ascii=False), now_iso()),
+        )
+        self.conn.commit()
+
+    def log_tool_call(
+        self, tool_name: str, arguments: dict[str, Any], result: Any,
+        *, success: bool = True, retries: int = 0, latency_ms: float = 0.0,
+    ) -> None:
+        summary = str(result)
+        if len(summary) > 500:
+            summary = summary[:500] + "..."
+        self.conn.execute(
+            """INSERT INTO tool_audit (tool_name, arguments_json, result_summary,
+               success, retries, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                tool_name, json.dumps(arguments, ensure_ascii=False), summary,
+                1 if success else 0, retries, latency_ms, now_iso(),
+            ),
+        )
+        self.conn.commit()
+
+    def stats(self) -> dict[str, Any]:
+        tables = [
+            "cache_kv", "cache_vec_meta", "conversations", "turns", "documents",
+            "doc_chunks", "ingest_jobs", "memories", "maintenance_log", "tool_audit",
+        ]
+        out = {"db_path": str(self.db_path), "dim": self.dim}
+        for t in tables:
+            out[t] = self.conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+        return out

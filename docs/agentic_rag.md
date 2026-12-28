@@ -1,0 +1,214 @@
+# Kat Agentic RAG 智能客服平台使用文档
+
+面向内部知识答疑与智能客服场景，从 0 到 1 搭建的通用 Agentic RAG 平台。全部代码在 `src/agentic/`，**新增独立包，不改动旧的 `cli/`、`src/core/`、`src/agents/`**。
+
+平台具备两种用法：
+1. **Agentic RAG 客服**：启用意图路由、语义缓存、多轮改写、分层记忆、知识检索与 CRAG，通过 `AgenticPipeline` 一条链跑通；
+2. **通用 Agent**：只用 `AgentRuntime` + 任意 SKILL.md + 注册的本地/MCP Tools，跑与客服无关的任务（不自动生成 tool，不做周期性 tool 校验增强）。
+
+---
+
+## 1. 架构与模块
+
+| 模块 | 文件 | 职责 | 对应项目责任 |
+|---|---|---|---|
+| 配置 | `config.py` | 读取 `conf.yaml` 的 `AGENTIC` 段与环境变量，LLM 可插拔 | — |
+| LLM 适配 | `llm.py` | `ChatModel` 协议；配了真实模型走 ChatOpenAI，否则离线 `MockChatModel` | 2 |
+| 存储底座 | `storage/` | 单 SQLite 分表模拟 Redis + MySQL，内嵌 FTS5/vec0 | 1/2/3/4 |
+| 意图路由 | `router/` | 规则 + 精准/向量语义缓存 + 小模型分类；多轮改写 | 1 |
+| Agent Harness | `harness/` | 通用 ReAct 闭环、Top-K 动态加载、Tool 注册与重试 | 2 |
+| 记忆系统 | `memory/` | 短期会话 + 长期记忆、艾宾浩斯保鲜、离线整理、上下文预算 | 3 |
+| 知识链路 | `knowledge/` | 离线 Dump、混合检索、RRF、Small-to-Big、CRAG | 3/4 |
+
+请求链路（客服模式）：
+
+```
+用户问题
+  -> 意图路由（规则 / 精准缓存 / 向量语义缓存 / 小模型分类）
+       ├─ chitchat -> 轻量寒暄应答
+       ├─ handoff  -> 创建人工工单
+       └─ qa
+            ├─ 命中语义缓存 -> 直接返回答案
+            └─ 多轮改写 -> 分层记忆+上下文预算 -> 通用 ReAct Harness
+                 -> 动态加载 Top-K Skills/Tools/Memory
+                 -> knowledge_search / crag_reflect / query_order ...
+                 -> 写回会话、长期记忆、语义缓存
+```
+
+---
+
+## 2. 建了什么表（单 SQLite 文件）
+
+默认路径 `data/agentic.sqlite`，由 `storage/schema.py` 的 `ddl()` 一次建好。一个文件内按前缀/职责模拟两套系统，同时内嵌 FTS5 与 sqlite-vec 虚拟表。
+
+### 2.1 Redis mock（`cache_*`，带 TTL）
+
+| 表名 | 字段 | 用途 |
+|---|---|---|
+| `cache_kv` | `cache_key(PK), value, expires_at, created_at` | **精准缓存**：归一化 query 的 hash → 已生成答案；命中直接返回，免调 Agent |
+| `cache_vec` | `id(PK), embedding float[512]` | **向量语义缓存索引**：存 query 向量，vec0 余弦 KNN |
+| `cache_vec_meta` | `id(PK), query, query_hash, answer, hits_json, expires_at, created_at` | 与 `cache_vec.id` 对齐；相似度 ≥ 阈值（默认 0.92）且未过期时复用答案 |
+
+### 2.2 MySQL mock（业务表）
+
+| 表名 | 字段 | 用途 |
+|---|---|---|
+| `conversations` | `id(PK), user_id, title, status, created_at, updated_at` | 会话主表，一次多轮对话的唯一标识 |
+| `turns` | `id(PK), conversation_id, role, content, intent, rewritten_query, cache_hit, latency_ms, meta_json, created_at` | 每轮输入/回答、意图分类、改写结果、缓存命中与耗时 |
+| `documents` | `doc_id(PK), title, source, owner_dept, acl_json, lang, content_hash, status, version, created_at, updated_at` | 知识文档台账与权限；`content_hash` 用于分钟级增量判重 |
+| `doc_chunks` | `chunk_id(PK), doc_id, seq, text, level, parent_chunk_id, fts_tokens, meta_json` | 分层切片正文：`level=0` 父块 / `level=1` 子块，Small-to-Big 靠 `parent_chunk_id` |
+| `chunk_fts` | `chunk_id UNINDEXED, doc_id UNINDEXED, fts_tokens` (FTS5) | BM25 关键词召回，与 `doc_chunks.fts_tokens` 同一分词口径 |
+| `chunk_vec` | `chunk_id TEXT PRIMARY KEY, embedding float[512]` (vec0) | 切片向量的余弦 KNN 召回 |
+| `ingest_jobs` | `job_id(PK), mode, status, docs_added, docs_updated, docs_deleted, error, started_at, finished_at` | 离线入库任务记录（T+1 全量 / 分钟级增量） |
+| `memories` | `memory_id(PK), user_id, conversation_id, content, kind, importance, stability, difficulty, elapsed_days, last_review_at, next_review_at, repetition, retrievability, source, meta_json, created_at` | 长期记忆与艾宾浩斯保鲜字段 |
+| `maintenance_log` | `id(PK), action, affected, details_json, created_at` | 离线整理（衰减、遗忘淘汰、缓存清理）日志 |
+| `tool_audit` | `id(PK), tool_name, arguments_json, result_summary, success, retries, latency_ms, created_at` | 每次工具调用的参数、重试次数与耗时审计 |
+
+运行 `python -m src.agentic.cli tables` 可在终端打印上述逐表说明；`TABLE_DOCS` 字典是单一事实来源。
+
+> **替换真实 Redis / MySQL**：`LocalStore` 封装了全部读写；把 `cache_*` 相关方法换成真实 Redis 客户端、把业务表方法换成 SQLAlchemy/MySQL 即可，上层模块无需改动。
+
+---
+
+## 3. 快速使用
+
+### 3.1 配置 LLM（可选）
+
+在 `conf.yaml` 增加（或用环境变量 `KAT_AGENTIC_BASE_URL` / `KAT_AGENTIC_API_KEY` / `KAT_AGENTIC_MODEL`）：
+
+```yaml
+AGENTIC:
+  db_path: data/agentic.sqlite
+  skills_dir: example/agentic/skills
+  embed_model: BAAI/bge-small-zh-v1.5
+  embed_dim: 512
+  max_steps: 8
+  top_k_skills: 3
+  top_k_memories: 5
+  semantic_cache_threshold: 0.92
+  cache_ttl_seconds: 1800
+  LLM:
+    base_url: https://your-openai-compatible-endpoint/v1
+    api_key: your-key
+    model: your-model
+    temperature: 0.2
+```
+
+未配置 `LLM` 时自动使用离线 `MockChatModel`，可无密钥跑通全链路与 demo。完整参数见 `src/agentic/config.py`。
+
+### 3.2 命令行
+
+```bash
+# 一键演示：入库 + 闲聊/问答/多轮改写/缓存命中/转人工/订单查询
+.venv/bin/python -m src.agentic.cli demo
+
+# 离线知识入库（目录 / 单文件 / .jsonl；incremental 按 hash 跳过未变文档，full 删除消失文档）
+.venv/bin/python -m src.agentic.cli ingest example/agentic/knowledge --mode full
+.venv/bin/python -m src.agentic.cli ingest my_docs.jsonl --mode incremental --hyde
+
+# 单轮问答
+.venv/bin/python -m src.agentic.cli chat "年假怎么申请？" --conversation-id c1 --user-id u1
+
+# 多轮交互（支持指代消解、语义缓存、记忆积累）
+.venv/bin/python -m src.agentic.cli repl --conversation-id c1
+
+# 离线记忆整理（艾宾浩斯衰减 + 遗忘淘汰 + 过期缓存清理）
+.venv/bin/python -m src.agentic.cli maintain
+
+# 查看 skills / 表结构 / 库统计
+.venv/bin/python -m src.agentic.cli skills
+.venv/bin/python -m src.agentic.cli tables
+.venv/bin/python -m src.agentic.cli stats
+```
+
+### 3.3 Python API
+
+```python
+from src.agentic import AgenticConfig, LocalStore, AgenticPipeline, KnowledgeIngestor
+
+cfg = AgenticConfig.load()
+with LocalStore(cfg.db_path, dim=cfg.embed_dim) as store:
+    # 离线入库（权限 + 分层切片 + HyDE）
+    KnowledgeIngestor(cfg, store).ingest_dir("example/agentic/knowledge", mode="full")
+
+    pipe = AgenticPipeline(cfg, store=store)
+    r1 = pipe.handle("年假怎么申请？", conversation_id="c1", user_id="u1")
+    r2 = pipe.handle("那要提前几天提交？", conversation_id="c1", user_id="u1")
+    print(r1.intent, r1.route_reason, r1.answer)
+    print(r2.rewritten_query, r2.answer)
+```
+
+---
+
+## 4. 如何扩展：加 Skills 与 Tools 实现自己的 Agentic RAG
+
+### 4.1 添加 Skill
+
+在 `skills_dir` 下建 `<name>/SKILL.md`，front matter 声明关键词与依赖的 tools：
+
+```markdown
+---
+name: knowledge-qa
+description: 基于内部知识库回答政策制度类问题
+keywords: [年假, 报销, 政策, 流程]
+tools: [knowledge_search, crag_reflect]
+---
+
+# 技能指引
+1. 先调用 knowledge_search 检索知识库...
+```
+
+`AgentRuntime` 会按关键词/描述匹配度动态加载 Top-K（`top_k_skills`）个 skills，并把声明的 tools 一并绑定给 LLM。示例见 `example/agentic/skills/`。
+
+### 4.2 添加本地 Tool
+
+```python
+from src.agentic import AgenticConfig, LocalStore, ToolRegistry, AgentRuntime, load_skills
+
+cfg = AgenticConfig.load()
+with LocalStore(cfg.db_path) as store:
+    registry = ToolRegistry(cfg, store)
+
+    @registry.tool(name="query_weather", description="查询城市天气", keywords=["天气", "气温"])
+    def query_weather(city: str) -> dict:
+        return {"city": city, "temp": 26}
+
+    rt = AgentRuntime(cfg, registry, skills=load_skills(cfg.skills_dir))
+    print(rt.run("北京今天多少度？").answer)
+```
+
+`@registry.tool` 自动从类型注解推断 JSON Schema 并做参数校验；调用失败时指数退避重试（默认 3 次，退避基数 0.5s），每次写 `tool_audit` 表。也可用 `registry.register(...)` 显式传 `parameters`，或用 `registry.register_mcp(...)` 预留 MCP 工具位（在 `mcp_adapter()` 接入真实 MCP 客户端）。
+
+### 4.3 通用用途（非客服）
+
+不使用 `AgenticPipeline`，直接用 `AgentRuntime` + 自己的 skills/tools 即可；`AgentRuntime` 不依赖意图路由、知识库或记忆表，是纯通用 ReAct 引擎。
+
+---
+
+## 5. 四大责任的实现要点
+
+1. **意图路由与多轮改写**（`router/`）
+   - 成本递增：规则匹配 → `cache_kv` 精准缓存 → `cache_vec` 向量语义缓存 → 小模型分类（`llm.enabled` 时启用）。
+   - 三类分流：`chitchat`（寒暄）、`handoff`（投诉/转人工，自动建工单）、`qa`（复杂问答）。
+   - 改写：指代补全、同义词替换、Step-forward；真实 LLM 下做语义改写，离线走规则。
+
+2. **Agent Harness 与 Runtime**（`harness/`）
+   - `Prompt Build → LLM → Tool Calling → State Update` 闭环，默认最多 `max_steps=8` 轮。
+   - 动态 Top-K 筛选 Memory / Skills / Tools；本地 Tool 与 MCP Tool 统一契约。
+   - 参数校验、指数退避重试、LLM 可插拔（异常降级），工具审计落 `tool_audit`。
+
+3. **记忆系统与上下文管理**（`memory/`）
+   - 短期记忆 = `turns` 表最近 N 轮；长期记忆 = `memories` 表。
+   - 艾宾浩斯：`R = (1 + t/S)^-1`，复习提升稳定性 `S`；`maintain` 定期衰减、淘汰低可提取度/超期记忆并清理过期缓存。
+   - 上下文预算递进：遗忘低重要度记忆 → 截断历史 → 摘要被丢弃轮次；CRAG 由 `crag_reflect` 工具提供知识评估与改写再检索。
+
+4. **检索链路与知识保鲜**（`knowledge/`）
+   - 离线 Dump：`check_permission` 权限校验 → 父/子分层切片 → HyDE 增强（可选）→ `incremental`（按 `content_hash` 跳过未变）或 `full`（删除消失文档），任务记 `ingest_jobs`。
+   - 在线融合：BM25 + 向量多路召回 → RRF 粗排 → 词覆盖度精排 → Small-to-Big 用父块扩召回。
+
+---
+
+## 6. 网络与依赖
+
+- 检索依赖上一轮已装的 `fastembed` / `sqlite-vec` / `jieba`；`AgenticConfig` 默认 `HF_ENDPOINT=https://hf-mirror.com`（在 `embedder` 中设置），首次下载模型后本地缓存。
+- 无 Redis/MySQL/FastAPI 服务依赖，全部本地 SQLite 单文件运行。
