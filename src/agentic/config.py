@@ -43,6 +43,13 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass
 class LLMConfig:
     # 可插拔 LLM：填好 base_url/api_key/model 即启用真实 ChatOpenAI；留空则离线 Mock
@@ -74,12 +81,15 @@ class AgenticConfig:
     tool_retry_max: int = 3
     tool_retry_backoff: float = 0.5
 
-    # 检索
+    # 检索（离线拆分/向量化/存储/召回 + 在线精排）
     chunk_size: int = 400
     chunk_overlap: int = 60
     rrf_k: int = 60
     recall_top_k: int = 20
     small_to_big_expand: int = 1
+    rerank_enabled: bool = True
+    rerank_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
+    rerank_weight: float = 0.05
     semantic_cache_threshold: float = 0.92
     cache_ttl_seconds: int = 1800
 
@@ -129,6 +139,9 @@ class AgenticConfig:
             rrf_k=_env_int("KAT_AGENTIC_RRF_K", section.get("rrf_k", 60)),
             recall_top_k=_env_int("KAT_AGENTIC_RECALL_TOP_K", section.get("recall_top_k", 20)),
             small_to_big_expand=_env_int("KAT_AGENTIC_SMALL_TO_BIG_EXPAND", section.get("small_to_big_expand", 1)),
+            rerank_enabled=_env_bool("KAT_AGENTIC_RERANK_ENABLED", section.get("rerank_enabled", True)),
+            rerank_model=str(os.environ.get("KAT_AGENTIC_RERANK_MODEL", section.get("rerank_model", "Xenova/ms-marco-MiniLM-L-6-v2"))),
+            rerank_weight=_env_float("KAT_AGENTIC_RERANK_WEIGHT", section.get("rerank_weight", 0.05)),
             semantic_cache_threshold=_env_float(
                 "KAT_AGENTIC_SEMANTIC_CACHE_THRESHOLD",
                 section.get("semantic_cache_threshold", 0.92),

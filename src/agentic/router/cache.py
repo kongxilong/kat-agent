@@ -17,7 +17,7 @@ import numpy as np
 
 from ..config import AgenticConfig
 from ..storage import LocalStore, query_hash
-from src.retrieval.embedder import LocalEmbedder
+from ..retrieval.embedder import LocalEmbedder
 
 
 @dataclass

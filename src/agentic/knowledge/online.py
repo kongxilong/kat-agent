@@ -1,6 +1,12 @@
 # Copyright (c) 2026 Kat Tech
 # SPDX-License-Identifier: Apache-2.0
-"""在线融合检索链路：BM25 + 向量多路召回 -> RRF 粗排 -> 精排 -> Small-to-Big 扩召回。"""
+"""在线融合检索链路（业务增强层）。
+
+底层 BM25 + 向量多路召回与 RRF 融合统一委托 ..retrieval.HybridStore；
+精排由 ..retrieval.reranker 的模型精排服务（CrossEncoder，离线降级启发式）完成；
+本模块只保留 Agentic RAG 特有的业务增强：
+  权限过滤 -> 模型精排 -> 去重 -> Small-to-Big 父块扩召回。
+"""
 
 from __future__ import annotations
 
@@ -8,13 +14,10 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-import numpy as np
-import sqlite_vec
-
 from ..config import AgenticConfig
+from ..retrieval import LocalEmbedder, Reranker, create_reranker
+from ..retrieval.store import HybridStore, SearchResult
 from ..storage import LocalStore
-from src.retrieval.embedder import LocalEmbedder
-from src.retrieval.tokenizer import build_fts_query
 
 
 @dataclass
@@ -37,10 +40,25 @@ class HybridRetriever:
         cfg: AgenticConfig | None = None,
         store: LocalStore | None = None,
         embedder: LocalEmbedder | None = None,
+        reranker: Reranker | None = None,
     ):
         self.cfg = cfg or AgenticConfig.load()
         self.store = store or LocalStore(self.cfg.db_path, dim=self.cfg.embed_dim)
-        self.embedder = embedder or LocalEmbedder(self.cfg.embed_model, self.cfg.embed_dim)
+        # 统一检索底座：与 LocalStore 共享同一连接与同一个 Embedder 实例
+        self.backend: HybridStore = self.store.hybrid
+        if embedder is not None:
+            self.backend._embedder = embedder
+        elif self.backend._embedder is None:
+            self.backend._embedder = LocalEmbedder(
+                self.cfg.embed_model, self.cfg.embed_dim
+            )
+        self.embedder = self.backend.embedder
+        # 模型精排服务（可注入自定义实现，默认按配置懒加载）
+        self.reranker: Reranker = reranker or create_reranker(
+            enabled=self.cfg.rerank_enabled,
+            model_name=self.cfg.rerank_model,
+            weight=self.cfg.rerank_weight,
+        )
 
     def _allowed_doc_ids(self, dept: str | None) -> set[str] | None:
         if not dept:
@@ -51,41 +69,37 @@ class HybridRetriever:
         }
 
     def search_fts(self, query: str, top_k: int) -> list[tuple[str, float]]:
-        expr = build_fts_query(query)
-        if not expr:
-            return []
-        rows = self.store.conn.execute(
-            """SELECT chunk_id, bm25(chunk_fts) AS score FROM chunk_fts
-               WHERE chunk_fts MATCH ? ORDER BY score LIMIT ?""",
-            (expr, top_k * 2),
-        ).fetchall()
-        return [(r["chunk_id"], -float(r["score"])) for r in rows]
+        """透传到底座 BM25 召回。"""
+        return self.backend.search_fts(query, top_k)
 
     def search_vector(self, query: str, top_k: int) -> list[tuple[str, float]]:
-        qvec = self.embedder.embed_one(query)
-        rows = self.store.conn.execute(
-            """SELECT chunk_id, distance FROM chunk_vec
-               WHERE embedding MATCH ? AND k = ? ORDER BY distance""",
-            (sqlite_vec.serialize_float32(np.asarray(qvec, dtype=np.float32)), top_k * 2),
-        ).fetchall()
-        return [(r["chunk_id"], 1.0 - float(r["distance"]) ** 2 / 2.0) for r in rows]
+        """透传到底座向量召回。"""
+        return self.backend.search_vector(query, top_k)
+
+    @staticmethod
+    def _from_candidates(candidates: list[SearchResult]) -> list[RetrievedHit]:
+        return [
+            RetrievedHit(
+                chunk_id=c.chunk_id, doc_id=c.doc_id, text=c.text, score=c.score,
+                fts_rank=c.fts_rank, vec_rank=c.vector_rank,
+                level=c.level, parent_chunk_id=c.parent_chunk_id, meta=c.meta,
+            )
+            for c in candidates
+        ]
 
     def _rerank(
         self, query: str, hits: list[RetrievedHit], allowed: set[str] | None
     ) -> list[RetrievedHit]:
-        """轻量精排：RRF 分 + 查询词覆盖度 + 双路共识奖励，并做权限过滤。"""
-        from src.retrieval.tokenizer import tokenize_for_fts
-
-        q_terms = set(tokenize_for_fts(query).split())
-        for h in hits:
-            if allowed is not None and h.doc_id not in allowed:
-                h.score = -1.0
-                continue
-            terms = set(tokenize_for_fts(h.text).split())
-            overlap = len(q_terms & terms) / max(len(q_terms), 1)
+        """精排：权限过滤 + 模型精排分 + 双路共识奖励，按总分重排。"""
+        if allowed is not None:
+            hits = [h for h in hits if h.doc_id in allowed]
+        if not hits:
+            return []
+        model_scores = self.reranker.score(query, [h.text for h in hits])
+        for h, ms in zip(hits, model_scores):
             consensus = 0.02 if (h.fts_rank and h.vec_rank) else 0.0
-            h.score = h.score + 0.05 * overlap + consensus
-        return sorted([h for h in hits if h.score >= 0], key=lambda h: -h.score)
+            h.score = h.score + self.reranker.weight * ms + consensus
+        return sorted(hits, key=lambda h: -h.score)
 
     def search(
         self,
@@ -99,33 +113,12 @@ class HybridRetriever:
         """统一检索入口；mode = hybrid | fts | vector。"""
         candidate_k = max(self.cfg.recall_top_k, top_k * 3)
         allowed = self._allowed_doc_ids(dept)
-        fts = self.search_fts(query, candidate_k) if mode in ("hybrid", "fts") else []
-        vec = self.search_vector(query, candidate_k) if mode in ("hybrid", "vector") else []
 
-        fused: dict[str, float] = {}
-        fts_rank: dict[str, int] = {}
-        vec_rank: dict[str, int] = {}
-        for rank, (cid, _) in enumerate(fts, 1):
-            fts_rank[cid] = rank
-            fused[cid] = fused.get(cid, 0.0) + 1.0 / (self.cfg.rrf_k + rank)
-        for rank, (cid, _) in enumerate(vec, 1):
-            vec_rank[cid] = rank
-            fused[cid] = fused.get(cid, 0.0) + 1.0 / (self.cfg.rrf_k + rank)
-
-        chunks = self.store.get_chunks(fused.keys())
-        hits = []
-        for cid, score in fused.items():
-            ch = chunks.get(cid)
-            if ch is None:
-                continue
-            hits.append(
-                RetrievedHit(
-                    chunk_id=cid, doc_id=ch["doc_id"], text=ch["text"], score=score,
-                    fts_rank=fts_rank.get(cid), vec_rank=vec_rank.get(cid),
-                    level=int(ch["level"]), parent_chunk_id=ch["parent_chunk_id"],
-                    meta=json.loads(ch["meta_json"] or "{}"),
-                )
-            )
+        # 双路召回 + RRF 融合完全复用底座
+        candidates = self.backend.search_candidates(
+            query, mode=mode, candidate_k=candidate_k, rrf_k=self.cfg.rrf_k
+        )
+        hits = self._from_candidates(candidates)
         hits = self._rerank(query, hits, allowed)
 
         # 去重：同 doc 下过密的相邻子块只保留最高分
@@ -142,7 +135,7 @@ class HybridRetriever:
         out: list[RetrievedHit] = []
         for h in hits:
             cnt = seen_docs.get(h.doc_id, 0)
-            if cnt >= 3:  # 单文档最多保留 3 个片段，避免echos
+            if cnt >= 3:  # 单文档最多保留 3 个片段，避免echo
                 continue
             seen_docs[h.doc_id] = cnt + 1
             out.append(h)
@@ -168,6 +161,7 @@ class HybridRetriever:
                             chunk_id=pid, doc_id=parent["doc_id"], text=parent["text"],
                             score=h.score, fts_rank=h.fts_rank, vec_rank=h.vec_rank,
                             level=0, parent_chunk_id="", expanded=True,
+                            meta=json.loads(parent["meta_json"] or "{}"),
                         )
                     )
                     continue

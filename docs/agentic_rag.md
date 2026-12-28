@@ -56,9 +56,11 @@
 | `conversations` | `id(PK), user_id, title, status, created_at, updated_at` | 会话主表，一次多轮对话的唯一标识 |
 | `turns` | `id(PK), conversation_id, role, content, intent, rewritten_query, cache_hit, latency_ms, meta_json, created_at` | 每轮输入/回答、意图分类、改写结果、缓存命中与耗时 |
 | `documents` | `doc_id(PK), title, source, owner_dept, acl_json, lang, content_hash, status, version, created_at, updated_at` | 知识文档台账与权限；`content_hash` 用于分钟级增量判重 |
-| `doc_chunks` | `chunk_id(PK), doc_id, seq, text, level, parent_chunk_id, fts_tokens, meta_json` | 分层切片正文：`level=0` 父块 / `level=1` 子块，Small-to-Big 靠 `parent_chunk_id` |
-| `chunk_fts` | `chunk_id UNINDEXED, doc_id UNINDEXED, fts_tokens` (FTS5) | BM25 关键词召回，与 `doc_chunks.fts_tokens` 同一分词口径 |
-| `chunk_vec` | `chunk_id TEXT PRIMARY KEY, embedding float[512]` (vec0) | 切片向量的余弦 KNN 召回 |
+| `chunks` | `chunk_id(PK), doc_id, seq, text, level, parent_chunk_id, fts_tokens, meta_json` | 分层切片正文：`level=0` 父块 / `level=1` 子块，Small-to-Big 靠 `parent_chunk_id`。**由 `retrieval.HybridStore` 定义** |
+| `chunks_fts` | `chunk_id UNINDEXED, doc_id UNINDEXED, fts_tokens` (FTS5) | BM25 关键词召回，与 `chunks.fts_tokens` 同一分词口径。**复用底座** |
+| `chunks_vec` | `chunk_id TEXT PRIMARY KEY, embedding float[512]` (vec0) | 切片向量的余弦 KNN 召回。**复用底座** |
+
+> **检索能力全部内聚在 `src/agentic/retrieval/`**（原独立 `src/retrieval/` 已移除）：`documents / chunks / chunks_fts / chunks_vec` 四张表的 DDL 由 `retrieval/store.py` 的 `ddl()` 统一定义（`storage/schema.py` 直接拼接复用），BM25 + 向量召回 + RRF 融合由 `HybridStore.search_candidates()` 唯一实现，模型精排由 `retrieval/reranker.py` 提供。`LocalStore` 持有共享同一 SQLite 连接的 `HybridStore`（`store.hybrid`），`HybridRetriever` 只叠加权限过滤、模型精排、去重、Small-to-Big 等业务增强。
 | `ingest_jobs` | `job_id(PK), mode, status, docs_added, docs_updated, docs_deleted, error, started_at, finished_at` | 离线入库任务记录（T+1 全量 / 分钟级增量） |
 | `memories` | `memory_id(PK), user_id, conversation_id, content, kind, importance, stability, difficulty, elapsed_days, last_review_at, next_review_at, repetition, retrievability, source, meta_json, created_at` | 长期记忆与艾宾浩斯保鲜字段 |
 | `maintenance_log` | `id(PK), action, affected, details_json, created_at` | 离线整理（衰减、遗忘淘汰、缓存清理）日志 |
@@ -85,6 +87,9 @@ AGENTIC:
   max_steps: 8
   top_k_skills: 3
   top_k_memories: 5
+  rerank_enabled: true
+  rerank_model: Xenova/ms-marco-MiniLM-L-6-v2
+  rerank_weight: 0.05
   semantic_cache_threshold: 0.92
   cache_ttl_seconds: 1800
   LLM:
@@ -115,10 +120,21 @@ AGENTIC:
 # 离线记忆整理（艾宾浩斯衰减 + 遗忘淘汰 + 过期缓存清理）
 .venv/bin/python -m src.agentic.cli maintain
 
+# 直接检索知识库（叠加模型精排，--no-rerank 关闭）
+.venv/bin/python -m src.agentic.cli search "年假怎么申请？" --top-k 5
+.venv/bin/python -m src.agentic.cli search "年假怎么申请？" --no-rerank
+
+# BEIR 自动化基准测试
+.venv/bin/python -m src.agentic.cli benchmark --dataset scifact --db data/beir_scifact.sqlite
+.venv/bin/python -m src.agentic.cli benchmark --dataset scifact --db data/beir_scifact.sqlite --skip-ingest
+
 # 查看 skills / 表结构 / 库统计
 .venv/bin/python -m src.agentic.cli skills
 .venv/bin/python -m src.agentic.cli tables
 .venv/bin/python -m src.agentic.cli stats
+
+# 独立检索引擎入口（拆分/入库/检索/BEIR，详见 docs/retrieval.md）
+.venv/bin/python -m src.agentic.retrieval.cli add example/retrieval/sample.md --db data/my_kb.sqlite
 ```
 
 ### 3.3 Python API
@@ -202,9 +218,10 @@ with LocalStore(cfg.db_path) as store:
    - 艾宾浩斯：`R = (1 + t/S)^-1`，复习提升稳定性 `S`；`maintain` 定期衰减、淘汰低可提取度/超期记忆并清理过期缓存。
    - 上下文预算递进：遗忘低重要度记忆 → 截断历史 → 摘要被丢弃轮次；CRAG 由 `crag_reflect` 工具提供知识评估与改写再检索。
 
-4. **检索链路与知识保鲜**（`knowledge/`）
-   - 离线 Dump：`check_permission` 权限校验 → 父/子分层切片 → HyDE 增强（可选）→ `incremental`（按 `content_hash` 跳过未变）或 `full`（删除消失文档），任务记 `ingest_jobs`。
-   - 在线融合：BM25 + 向量多路召回 → RRF 粗排 → 词覆盖度精排 → Small-to-Big 用父块扩召回。
+4. **检索链路与知识保鲜**（`retrieval/` + `knowledge/`）
+   - 全部检索能力内聚在 `src/agentic/retrieval/`：离线拆分（`chunk_text`）、中文分词（`tokenize_for_fts`）、向量化（`LocalEmbedder`）、存储与 FTS5/vec0 索引（`HybridStore`）、在线 BM25+向量召回与 RRF 粗排（`search_candidates`）、模型精排（`reranker.py`）。
+   - 离线 Dump（`knowledge/offline.py`）：`check_permission` 权限校验 → 父/子分层切片 → HyDE 增强（可选）→ `incremental`（按 `content_hash` 跳过未变）或 `full`（删除消失文档），任务记 `ingest_jobs`。
+   - 在线融合（`knowledge/online.py`）：底座 `search_candidates()` 完成双路召回与 RRF → 权限过滤 → Cross-Encoder 模型精排（`KAT_AGENTIC_RERANK_ENABLED` 开关，`KAT_AGENTIC_RERANK_MODEL` 切模型，离线自动降级 `HeuristicReranker`）→ 去重 → Small-to-Big 用父块扩召回。
 
 ---
 

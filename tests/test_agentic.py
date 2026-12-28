@@ -152,6 +152,46 @@ def test_memory_ebbinghaus_and_maintain(cfg, store):
     assert store.stats()["memories"] == 1
 
 
+def test_retrieval_backend_shared(cfg, store, tmp_path):
+    """验证检索底座（HybridStore）与 Agentic 上层共用同一份索引。
+
+    - HybridStore 直接入库的数据，能被 HybridRetriever 检索到；
+    - 分层切片（level / parent_chunk_id）落库后，Small-to-Big 可扩召回父块。
+    """
+    from src.agentic.retrieval.store import HybridStore, ddl
+    from src.agentic.storage.schema import ddl as agentic_ddl
+
+    assert set(["documents", "chunks", "chunks_fts", "chunks_vec"]).issubset(
+        set(TABLE_DOCS.keys())
+    )
+    assert "doc_chunks" not in TABLE_DOCS
+    assert "CREATE TABLE IF NOT EXISTS chunks" in agentic_ddl(cfg.embed_dim)
+    assert "CREATE TABLE IF NOT EXISTS chunks" in ddl(cfg.embed_dim)
+
+    # 用底座直接入库一篇文档
+    backend = HybridStore(conn=store.conn)
+    backend.add_document(
+        "base_doc", "年假需提前三个工作日提交，由主管审批后生效。", title="年假规定"
+    )
+    ret = HybridRetriever(cfg, store)
+    hits = ret.search("年假提前几天提交", top_k=3)
+    assert hits and hits[0].doc_id == "base_doc"
+
+    # 底座的 search_candidates 与 agentic 检索结果一致（同一张表）
+    cands = backend.search_candidates("年假提前几天提交", candidate_k=10)
+    assert cands and cands[0].doc_id == "base_doc"
+    assert cands[0].fts_rank is not None or cands[0].vector_rank is not None
+
+    # 双向：同一个 db 文件分别被两个入口打开也能互通
+    db_file = tmp_path / "shared.sqlite"
+    with HybridStore(db_file) as s1:
+        s1.add_document("shared_doc", "差旅住宿一线城市每晚不超过 500 元。")
+    with LocalStore(db_file, dim=cfg.embed_dim) as s2:
+        r2 = HybridRetriever(cfg, s2)
+        h2 = r2.search("一线城市住宿标准", top_k=3)
+        assert h2 and h2[0].doc_id == "shared_doc"
+
+
 def test_pipeline_end_to_end(cfg, store):
     pipe = AgenticPipeline(cfg, store=store)
     pipe.ingestor.ingest_dir(SAMPLE_KB, mode="full")

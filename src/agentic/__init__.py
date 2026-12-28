@@ -9,6 +9,10 @@ from .knowledge import (
 )
 from .memory import MemoryManager
 from .pipeline import AgenticPipeline, PipelineResponse
+from .retrieval import (
+    CrossEncoderReranker, HeuristicReranker, HybridStore, LocalEmbedder,
+    chunk_text, create_reranker, tokenize_for_fts,
+)
 from .router import IntentRouter, QueryRewriter, SemanticCache
 from .storage import TABLE_DOCS, LocalStore
 
@@ -18,4 +22,6 @@ __all__ = [
     "MemoryManager", "AgenticPipeline", "PipelineResponse",
     "IntentRouter", "QueryRewriter", "SemanticCache",
     "LocalStore", "TABLE_DOCS",
+    "HybridStore", "LocalEmbedder", "chunk_text", "tokenize_for_fts",
+    "CrossEncoderReranker", "HeuristicReranker", "create_reranker",
 ]

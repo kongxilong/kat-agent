@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Kat Tech
 # SPDX-License-Identifier: Apache-2.0
-"""命令行入口：python -m src.retrieval.cli <command>"""
+"""命令行入口：python -m src.agentic.retrieval.cli <command>"""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from .benchmark import evaluate_mode, load_beir, run_beir_benchmark
 from .store import HybridStore
 
 DEFAULT_DB = Path("data/retrieval.sqlite")
-SAMPLE_DIR = Path(__file__).resolve().parents[2] / "example" / "retrieval"
+SAMPLE_DIR = Path(__file__).resolve().parents[3] / "example" / "retrieval"
 
 
 def _add_db_arg(parser: argparse.ArgumentParser) -> None:

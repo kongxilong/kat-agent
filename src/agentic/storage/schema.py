@@ -7,11 +7,14 @@
   - MySQL mock（业务表）：会话、轮次、知识文档、分层切片、入库任务、长期记忆、
     离线整理日志、工具审计。
 
-同时内嵌 FTS5 与 sqlite-vec 虚拟表，让 knowledge 模块在同一库内完成混合检索。
+检索相关表（documents / chunks / chunks_fts / chunks_vec）直接复用
+..retrieval.store.ddl()，作为全项目唯一的检索底座；本文件只维护业务表。
 每张表的字段与用途见 TABLE_DOCS，docs/agentic_rag.md 会直接引用。
 """
 
 from __future__ import annotations
+
+from ..retrieval.store import ddl as retrieval_ddl
 
 TABLE_DOCS: dict[str, dict[str, str]] = {
     "cache_kv": {
@@ -44,18 +47,18 @@ TABLE_DOCS: dict[str, dict[str, str]] = {
         "columns": "doc_id(PK), title, source, owner_dept, acl_json, lang, content_hash, status, version, created_at, updated_at",
         "usage": "保存知识文档元数据与权限(ACL)；内容哈希用于分钟级增量判重。",
     },
-    "doc_chunks": {
-        "role": "MySQL mock · 分层切片正文",
+    "chunks": {
+        "role": "检索底座 · 分层切片正文（复用 ..retrieval）",
         "columns": "chunk_id(PK), doc_id, seq, text, level, parent_chunk_id, fts_tokens, meta_json",
         "usage": "保存分层切片(level 0=父块/1=子块)与 jieba 预分词；Small-to-Big 通过 parent_chunk_id 扩召回。",
     },
-    "chunk_fts": {
-        "role": "检索 · FTS5 倒排索引",
+    "chunks_fts": {
+        "role": "检索底座 · FTS5 倒排索引（复用 ..retrieval）",
         "columns": "chunk_id UNINDEXED, doc_id UNINDEXED, fts_tokens, tokenize='unicode61'",
-        "usage": "BM25 关键词召回，与 doc_chunks.fts_tokens 保持同一分词口径。",
+        "usage": "BM25 关键词召回，与 chunks.fts_tokens 保持同一分词口径。",
     },
-    "chunk_vec": {
-        "role": "检索 · sqlite-vec 向量索引",
+    "chunks_vec": {
+        "role": "检索底座 · sqlite-vec 向量索引（复用 ..retrieval）",
         "columns": "chunk_id TEXT PRIMARY KEY, embedding float[dim]",
         "usage": "chunk 向量的余弦 KNN 召回。",
     },
@@ -83,7 +86,8 @@ TABLE_DOCS: dict[str, dict[str, str]] = {
 
 
 def ddl(dim: int = 512) -> str:
-    return f"""
+    # 检索相关表（documents / chunks / chunks_fts / chunks_vec）统一由底座提供
+    return retrieval_ddl(dim) + f"""
     -- ===== Redis mock：精准 + 向量语义缓存 =====
     CREATE TABLE IF NOT EXISTS cache_kv (
         cache_key TEXT PRIMARY KEY,
@@ -126,39 +130,6 @@ def ddl(dim: int = 512) -> str:
         created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_turns_conv ON turns(conversation_id, id);
-
-    -- ===== MySQL mock：知识文档与分层切片 =====
-    CREATE TABLE IF NOT EXISTS documents (
-        doc_id TEXT PRIMARY KEY,
-        title TEXT NOT NULL DEFAULT '',
-        source TEXT NOT NULL DEFAULT '',
-        owner_dept TEXT NOT NULL DEFAULT '',
-        acl_json TEXT NOT NULL DEFAULT '[]',
-        lang TEXT NOT NULL DEFAULT '',
-        content_hash TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'active',
-        version INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS doc_chunks (
-        chunk_id TEXT PRIMARY KEY,
-        doc_id TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        text TEXT NOT NULL,
-        level INTEGER NOT NULL DEFAULT 1,
-        parent_chunk_id TEXT NOT NULL DEFAULT '',
-        fts_tokens TEXT NOT NULL DEFAULT '',
-        meta_json TEXT NOT NULL DEFAULT '{{}}'
-    );
-    CREATE INDEX IF NOT EXISTS idx_chunks_doc ON doc_chunks(doc_id);
-    CREATE INDEX IF NOT EXISTS idx_chunks_parent ON doc_chunks(parent_chunk_id);
-    CREATE VIRTUAL TABLE IF NOT EXISTS chunk_fts USING fts5(
-        chunk_id UNINDEXED, doc_id UNINDEXED, fts_tokens, tokenize='unicode61'
-    );
-    CREATE VIRTUAL TABLE IF NOT EXISTS chunk_vec USING vec0(
-        chunk_id TEXT PRIMARY KEY, embedding float[{dim}]
-    );
 
     -- ===== MySQL mock：任务 / 记忆 / 日志 =====
     CREATE TABLE IF NOT EXISTS ingest_jobs (

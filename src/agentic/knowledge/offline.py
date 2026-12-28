@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """离线知识 Dump 链路：权限校验 -> 分层切片 -> HyDE 增强 -> T+1 全量 / 分钟级增量。
 
-复用 src/retrieval 的 chunk_text / tokenize_for_fts / LocalEmbedder，
-产物落入 LocalStore 的 documents / doc_chunks / chunk_fts / chunk_vec / ingest_jobs。
+复用 ..retrieval 统一检索底座的 chunk_text / tokenize_for_fts / LocalEmbedder
+与 HybridStore（共享 LocalStore 连接），产物落入 documents / chunks /
+chunks_fts / chunks_vec / ingest_jobs。
 """
 
 from __future__ import annotations
@@ -21,9 +22,9 @@ import numpy as np
 from ..config import AgenticConfig
 from ..llm import ChatModel, LLMResponse, create_chat_model
 from ..storage import LocalStore, now_iso
-from src.retrieval.chunker import chunk_text
-from src.retrieval.embedder import LocalEmbedder
-from src.retrieval.tokenizer import tokenize_for_fts
+from ..retrieval.chunker import chunk_text
+from ..retrieval.embedder import LocalEmbedder
+from ..retrieval.tokenizer import tokenize_for_fts
 
 logger = logging.getLogger(__name__)
 

@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from src.retrieval.benchmark import mrr_at_k, ndcg_at_k, recall_at_k
-from src.retrieval.chunker import chunk_text
-from src.retrieval.tokenizer import build_fts_query, tokenize_for_fts
+from src.agentic.retrieval.benchmark import mrr_at_k, ndcg_at_k, recall_at_k
+from src.agentic.retrieval.chunker import chunk_text
+from src.agentic.retrieval.tokenizer import build_fts_query, tokenize_for_fts
 
 
 def test_tokenize_chinese_and_english():
@@ -36,6 +36,21 @@ def test_chunk_text_respects_size_and_overlap():
 
 def test_chunk_text_empty():
     assert chunk_text("   ", "doc1") == []
+
+
+def test_heuristic_reranker_orders_by_relevance():
+    from src.agentic.retrieval import HeuristicReranker
+
+    r = HeuristicReranker()
+    scores = r.score("年假申请流程", ["年假需在 OA 系统提交申请", "差旅住宿标准 500 元"])
+    assert scores[0] > scores[1]
+    assert r.name == "heuristic"
+
+
+def test_create_reranker_disabled_is_heuristic():
+    from src.agentic.retrieval import HeuristicReranker, create_reranker
+
+    assert isinstance(create_reranker(enabled=False), HeuristicReranker)
 
 
 def test_ndcg_recall_mrr():

@@ -61,6 +61,25 @@ def _build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("demo", help="运行内置端到端演示（入库+问答+路由+记忆）")
     _add_db_arg(s)
+
+    s = sub.add_parser("search", help="直接检索知识库（混合/文本/语义 + 模型精排）")
+    _add_db_arg(s)
+    s.add_argument("query")
+    s.add_argument("--mode", choices=["hybrid", "fts", "vector"], default="hybrid")
+    s.add_argument("--top-k", type=int, default=5)
+    s.add_argument("--dept", default=None)
+    s.add_argument("--no-rerank", action="store_true", help="关闭模型精排")
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("benchmark", help="运行 BEIR 自动化基准测试")
+    _add_db_arg(s)
+    s.add_argument("--dataset", default="scifact")
+    s.add_argument("--max-corpus", type=int, default=None)
+    s.add_argument("--max-queries", type=int, default=None)
+    s.add_argument("--modes", default="fts,vector,hybrid")
+    s.add_argument("--skip-ingest", action="store_true")
+    s.add_argument("--json", action="store_true")
+
     return p
 
 
@@ -167,12 +186,73 @@ def cmd_demo(args: argparse.Namespace) -> None:
     print("\n[demo] 库统计:", json.dumps(pipe.store.stats(), ensure_ascii=False))
 
 
+def cmd_search(args: argparse.Namespace) -> None:
+    cfg = _cfg(args)
+    with LocalStore(cfg.db_path, dim=cfg.embed_dim) as store:
+        if args.no_rerank:
+            cfg.rerank_enabled = False
+        from .knowledge import HybridRetriever
+
+        hits = HybridRetriever(cfg, store).search(args.query, top_k=args.top_k, dept=args.dept)
+        if args.json:
+            print(json.dumps([h.__dict__ for h in hits], ensure_ascii=False, indent=2))
+            return
+        print(f"query: {args.query} | mode={args.mode} | rerank={cfg.rerank_enabled}")
+        for i, h in enumerate(hits, 1):
+            print(
+                f"\n[{i}] score={h.score:.5f} doc={h.doc_id} "
+                f"fts_rank={h.fts_rank} vec_rank={h.vec_rank} expanded={h.expanded}"
+            )
+            print("    " + h.text.replace("\n", " ")[:240])
+
+
+def cmd_benchmark(args: argparse.Namespace) -> None:
+    from .retrieval.benchmark import load_beir, evaluate_mode, run_beir_benchmark
+    from .retrieval.store import HybridStore
+
+    db = args.db or str(Path("data") / f"beir_{args.dataset}.sqlite")
+    ds = load_beir(args.dataset, max_corpus=args.max_corpus, max_queries=args.max_queries)
+    print(
+        f"[benchmark] dataset={ds.name} docs={len(ds.corpus)} "
+        f"queries={len(ds.queries)} qrels={len(ds.qrels)}"
+    )
+    with HybridStore(db) as store:
+        if args.skip_ingest:
+            print(f"[benchmark] 复用已有库：{store.stats()['chunks']} 个切片")
+            queries = (
+                dict(list(ds.queries.items())[: args.max_queries])
+                if args.max_queries
+                else ds.queries
+            )
+            results = {
+                mode: evaluate_mode(store, queries, ds.qrels, mode=mode)
+                for mode in args.modes.split(",")
+            }
+        else:
+            store.clear()
+            results = run_beir_benchmark(
+                store, ds, modes=tuple(args.modes.split(",")),
+                max_queries=args.max_queries,
+            )
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    else:
+        print("\n[benchmark] 结果汇总")
+        for mode, r in results.items():
+            print(
+                f"  {mode:6s} nDCG@10={r['ndcg@10']:.4f} "
+                f"Recall@10={r['recall@10']:.4f} Recall@100={r['recall@100']:.4f} "
+                f"MRR@10={r['mrr@10']:.4f} avg_latency={r['avg_latency_ms']:.2f}ms"
+            )
+
+
 def main() -> None:
     args = _build_parser().parse_args()
     {
         "ingest": cmd_ingest, "chat": cmd_chat, "repl": cmd_repl,
         "maintain": cmd_maintain, "skills": cmd_skills, "tables": cmd_tables,
-        "stats": cmd_stats, "demo": cmd_demo,
+        "stats": cmd_stats, "demo": cmd_demo, "search": cmd_search,
+        "benchmark": cmd_benchmark,
     }[args.command](args)
 
 

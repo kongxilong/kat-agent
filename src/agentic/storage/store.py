@@ -15,6 +15,7 @@ from typing import Any, Iterable
 import numpy as np
 import sqlite_vec
 
+from ..retrieval.store import HybridStore
 from .schema import ddl
 
 
@@ -45,6 +46,8 @@ class LocalStore:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(ddl(dim))
         self.conn.commit()
+        # 统一检索底座：共享同一连接，检索表由 ..retrieval.store.ddl 建好
+        self.hybrid = HybridStore(conn=self.conn, dim=dim)
 
     def close(self) -> None:
         self.conn.close()
@@ -248,64 +251,24 @@ class LocalStore:
         return docs
 
     def delete_document(self, doc_id: str) -> None:
-        ids = [
-            r[0]
-            for r in self.conn.execute(
-                "SELECT chunk_id FROM doc_chunks WHERE doc_id = ?", (doc_id,)
-            )
-        ]
-        for cid in ids:
-            self.conn.execute("DELETE FROM chunk_fts WHERE chunk_id = ?", (cid,))
-            self.conn.execute("DELETE FROM chunk_vec WHERE chunk_id = ?", (cid,))
-        self.conn.execute("DELETE FROM doc_chunks WHERE doc_id = ?", (doc_id,))
-        self.conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
-        self.conn.commit()
+        self.hybrid.delete_document(doc_id)
 
     def add_chunks(
         self, chunks: Iterable[dict[str, Any]], vectors: np.ndarray
     ) -> None:
+        """委托统一检索底座写入分层切片与向量。"""
         items = list(chunks)
-        for i, ch in enumerate(items):
-            cid = ch["chunk_id"]
-            self.conn.execute(
-                """INSERT OR REPLACE INTO doc_chunks
-                   (chunk_id, doc_id, seq, text, level, parent_chunk_id, fts_tokens, meta_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    cid, ch["doc_id"], ch["seq"], ch["text"], ch.get("level", 1),
-                    ch.get("parent_chunk_id", ""), ch.get("fts_tokens", ""),
-                    json.dumps(ch.get("meta") or {}, ensure_ascii=False),
-                ),
-            )
-            self.conn.execute(
-                "INSERT OR REPLACE INTO chunk_fts (chunk_id, doc_id, fts_tokens) VALUES (?, ?, ?)",
-                (cid, ch["doc_id"], ch.get("fts_tokens", "")),
-            )
-            self.conn.execute(
-                "INSERT OR REPLACE INTO chunk_vec (chunk_id, embedding) VALUES (?, ?)",
-                (cid, sqlite_vec.serialize_float32(np.asarray(vectors[i], dtype=np.float32))),
-            )
-        self.conn.commit()
+        if not items:
+            return
+        for ch in items:
+            ch.setdefault("fts_tokens", "")
+        self.hybrid.add_prepared_chunks(items[0]["doc_id"], items, vectors)
 
     def get_chunks(self, chunk_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
-        ids = list(chunk_ids)
-        if not ids:
-            return {}
-        rows = self.conn.execute(
-            "SELECT * FROM doc_chunks WHERE chunk_id IN (%s)" % ",".join("?" * len(ids)), ids
-        ).fetchall()
-        return {r["chunk_id"]: dict(r) for r in rows}
+        return self.hybrid.get_chunks(chunk_ids)
 
     def get_parent_chunk(self, chunk_id: str) -> dict[str, Any] | None:
-        row = self.conn.execute(
-            "SELECT * FROM doc_chunks WHERE chunk_id = ?", (chunk_id,)
-        ).fetchone()
-        if not row or not row["parent_chunk_id"]:
-            return None
-        parent = self.conn.execute(
-            "SELECT * FROM doc_chunks WHERE chunk_id = ?", (row["parent_chunk_id"],)
-        ).fetchone()
-        return dict(parent) if parent else None
+        return self.hybrid.get_parent_chunk(chunk_id)
 
     # ---------- MySQL mock：任务 / 记忆 / 日志 ----------
     def start_job(self, job_id: str, mode: str) -> None:
@@ -396,7 +359,7 @@ class LocalStore:
     def stats(self) -> dict[str, Any]:
         tables = [
             "cache_kv", "cache_vec_meta", "conversations", "turns", "documents",
-            "doc_chunks", "ingest_jobs", "memories", "maintenance_log", "tool_audit",
+            "chunks", "ingest_jobs", "memories", "maintenance_log", "tool_audit",
         ]
         out = {"db_path": str(self.db_path), "dim": self.dim}
         for t in tables:

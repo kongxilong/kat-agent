@@ -1,6 +1,6 @@
 # Kat 本地混合检索引擎使用指南
 
-本文说明如何使用 `src/retrieval/` 下的本地检索引擎，把手头的新 `.md` 文档拆分、入库，并做关键词匹配与向量检索。全部能力在**单个 `.sqlite` 文件**内完成，零外部服务、可离线运行。
+本文说明如何使用 `src/agentic/retrieval/` 下的本地检索引擎，把手头的新 `.md` 文档拆分、入库，并做关键词匹配与向量检索。全部能力在**单个 `.sqlite` 文件**内完成，零外部服务、可离线运行。
 
 ## 1. 架构与能力
 
@@ -11,8 +11,11 @@
 | 关键词检索 | SQLite FTS5 (BM25) | 精确命中专有名词、错误码、API 名等 |
 | 向量检索 | `sqlite-vec` + FastEmbed | `BAAI/bge-small-zh-v1.5`（512 维 ONNX，无 PyTorch），语义近似匹配 |
 | 结果融合 | RRF (k=60) | 融合两路排序，兼顾字面匹配与语义召回 |
+| 模型精排 | `reranker.py` | Cross-Encoder（`Xenova/ms-marco-MiniLM-L-6-v2`，ONNX）逐对打分重排；离线自动降级启发式 |
 
-核心类 `HybridStore` 提供 `add_document` / `add_documents` / `search` / `delete_document` / `clear` / `stats`。
+核心类 `HybridStore` 提供 `add_document` / `add_documents` / `search` / `search_candidates` / `delete_document` / `clear` / `stats`。精排服务通过 `create_reranker()` 获取，在 `HybridRetriever` 中接入，可用 `KAT_AGENTIC_RERANK_ENABLED` 开关、`KAT_AGENTIC_RERANK_MODEL` 切换模型（中文更强可选 `BAAI/bge-reranker-v2-m3-int8`）。
+
+> **与 Agentic RAG 的关系**：本模块已完全内聚到 `src/agentic/retrieval/`，是 Agentic RAG 的唯一检索引擎（原独立 `src/retrieval/` 已移除）。`ddl(dim)` 定义了 `documents / chunks / chunks_fts / chunks_vec` 四张检索表的唯一结构，`HybridStore` 支持注入外部 `sqlite3.Connection` 与分层切片（`level` / `parent_chunk_id`）。`src/agentic/knowledge.HybridRetriever` 直接复用本模块的召回与 RRF 粗排，再叠加权限过滤、模型精排（`reranker.py`）与 Small-to-Big，详见 `docs/agentic_rag.md`。
 
 ## 2. 环境准备
 
@@ -40,7 +43,7 @@ uv pip install --python .venv/bin/python fastembed sqlite-vec jieba
 **① 入库（自动完成拆分 + 分词 + 向量化）**
 
 ```bash
-.venv/bin/python -m src.retrieval.cli add example/retrieval/sample.md \
+.venv/bin/python -m src.agentic.retrieval.cli add example/retrieval/sample.md \
   --db data/my_kb.sqlite \
   --doc-id cache_notes \
   --chunk-size 200 \
@@ -56,7 +59,7 @@ uv pip install --python .venv/bin/python fastembed sqlite-vec jieba
 **② 检索**
 
 ```bash
-.venv/bin/python -m src.retrieval.cli search "热点 key 过期瞬间并发请求如何处理" \
+.venv/bin/python -m src.agentic.retrieval.cli search "热点 key 过期瞬间并发请求如何处理" \
   --mode hybrid --top-k 2 --db data/my_kb.sqlite
 ```
 
@@ -72,7 +75,7 @@ query: 热点 key 过期瞬间并发请求如何处理 | mode=hybrid | top_k=2
 **③ 查看库状态**
 
 ```bash
-.venv/bin/python -m src.retrieval.cli stats --db data/my_kb.sqlite
+.venv/bin/python -m src.agentic.retrieval.cli stats --db data/my_kb.sqlite
 ```
 
 ```json
@@ -90,7 +93,7 @@ query: 热点 key 过期瞬间并发请求如何处理 | mode=hybrid | top_k=2
 ### 3.2 Python 方式（可先预览拆分结果，再入库检索）
 
 ```python
-from src.retrieval import HybridStore, chunk_text
+from src.agentic.retrieval import HybridStore, chunk_text
 
 md_path = "example/retrieval/sample.md"
 doc_id = "cache_notes"
@@ -140,7 +143,7 @@ with HybridStore("data/my_kb.sqlite", chunk_size=200, overlap=30) as store:
 
 ```bash
 # 整个目录入库（注意重名文件会互相覆盖，见 6.2）
-.venv/bin/python -m src.retrieval.cli add ./my_docs --db data/my_kb.sqlite --chunk-size 400
+.venv/bin/python -m src.agentic.retrieval.cli add ./my_docs --db data/my_kb.sqlite --chunk-size 400
 ```
 
 如需自定义每篇文档的 `title`、`lang`、`meta` 或不同 `chunk_size`，可用 JSONL 格式（每行一个 JSON 对象，字段 `doc_id`、`text` 必填，其余可选）：
@@ -151,7 +154,7 @@ with HybridStore("data/my_kb.sqlite", chunk_size=200, overlap=30) as store:
 ```
 
 ```bash
-.venv/bin/python -m src.retrieval.cli add ./docs.jsonl --db data/my_kb.sqlite
+.venv/bin/python -m src.agentic.retrieval.cli add ./docs.jsonl --db data/my_kb.sqlite
 ```
 
 Python 批量接口：
@@ -177,9 +180,9 @@ with HybridStore("data/my_kb.sqlite") as store:
 | `vector` | 512 维余弦相似度 KNN | 语义相近但措辞不同的查询 |
 
 ```bash
-.venv/bin/python -m src.retrieval.cli search "布隆过滤器" --mode fts --db data/my_kb.sqlite
-.venv/bin/python -m src.retrieval.cli search "如何处理数据库瞬时压力骤增" --mode vector --db data/my_kb.sqlite
-.venv/bin/python -m src.retrieval.cli search "缓存失效重建" --mode hybrid --top-k 5 --json --db data/my_kb.sqlite
+.venv/bin/python -m src.agentic.retrieval.cli search "布隆过滤器" --mode fts --db data/my_kb.sqlite
+.venv/bin/python -m src.agentic.retrieval.cli search "如何处理数据库瞬时压力骤增" --mode vector --db data/my_kb.sqlite
+.venv/bin/python -m src.agentic.retrieval.cli search "缓存失效重建" --mode hybrid --top-k 5 --json --db data/my_kb.sqlite
 ```
 
 `--json` 输出结构化结果，便于程序消费。
@@ -223,7 +226,7 @@ with HybridStore("data/my_kb.sqlite") as store:
 
 ```bash
 KAT_EMBED_MODEL=BAAI/bge-small-en-v1.5 KAT_EMBED_DIM=512 \
-  .venv/bin/python -m src.retrieval.cli add ./en_docs --db data/en_kb.sqlite
+  .venv/bin/python -m src.agentic.retrieval.cli add ./en_docs --db data/en_kb.sqlite
 ```
 
 - **`chunk_size` 选择**：太小会割裂上下文，太大则单块语义发散、稀释向量。中文笔记/文档一般 300–500 字符较稳。
@@ -233,13 +236,13 @@ KAT_EMBED_MODEL=BAAI/bge-small-en-v1.5 KAT_EMBED_DIM=512 \
 
 ```bash
 # 运行内置中/英/混合样例，输出 fts/vector/hybrid 的 nDCG@10、Recall@10、MRR@10
-.venv/bin/python -m src.retrieval.cli demo
+.venv/bin/python -m src.agentic.retrieval.cli demo
 
 # 运行 BEIR 基准（默认 scifact；首次会下载数据集）
-.venv/bin/python -m src.retrieval.cli benchmark --dataset scifact --db data/beir_scifact.sqlite
+.venv/bin/python -m src.agentic.retrieval.cli benchmark --dataset scifact --db data/beir_scifact.sqlite
 
 # 调参时复用已入库数据库，免于重复编码
-.venv/bin/python -m src.retrieval.cli benchmark --dataset scifact \
+.venv/bin/python -m src.agentic.retrieval.cli benchmark --dataset scifact \
   --db data/beir_scifact.sqlite --skip-ingest
 
 # 单元测试
