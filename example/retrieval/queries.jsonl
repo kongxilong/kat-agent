@@ -1,0 +1,16 @@
+{"query_id": "q_zh_01", "lang": "zh", "text": "不想起任何服务，能不能用一个本地文件同时做关键词和语义搜索？", "relevant_docs": ["zh_01", "mixed_01"]}
+{"query_id": "q_zh_02", "lang": "zh", "text": "为什么搜「缓存」这种两个字词在 FTS5 里查不到？", "relevant_docs": ["zh_02", "mixed_04"]}
+{"query_id": "q_zh_03", "lang": "zh", "text": "中文文档切块的时候每块应该设多大比较合适", "relevant_docs": ["zh_03", "mixed_03"]}
+{"query_id": "q_zh_04", "lang": "zh", "text": "有没有不用 torch、CPU 就能跑的中文 embedding 模型", "relevant_docs": ["zh_04", "mixed_03"]}
+{"query_id": "q_zh_05", "lang": "zh", "text": "关键词检索和向量检索分数没法直接比较怎么合并结果", "relevant_docs": ["zh_05", "mixed_01"]}
+{"query_id": "q_zh_06", "lang": "zh", "text": "热点 key 过期瞬间大量请求打到数据库叫什么，怎么解决", "relevant_docs": ["zh_07"]}
+{"query_id": "q_zh_07", "lang": "zh", "text": "智能体如何根据执行反馈自动生成并复用新工具", "relevant_docs": ["zh_06", "mixed_02"]}
+{"query_id": "q_en_01", "lang": "en", "text": "how does HNSW trade off M and efSearch for recall and latency", "relevant_docs": ["en_01"]}
+{"query_id": "q_en_02", "lang": "en", "text": "what benchmark provides corpus queries and qrels with nDCG@10", "relevant_docs": ["en_04"]}
+{"query_id": "q_en_03", "lang": "en", "text": "convert L2 distance of normalized vectors to cosine similarity in sqlite-vec", "relevant_docs": ["en_05", "mixed_01"]}
+{"query_id": "q_en_04", "lang": "en", "text": "why run embeddings through ONNX on CPU instead of PyTorch", "relevant_docs": ["en_03", "zh_04"]}
+{"query_id": "q_en_05", "lang": "en", "text": "cross-encoder reranker applied to top candidates from first stage", "relevant_docs": ["en_07"]}
+{"query_id": "q_mix_01", "lang": "mixed", "text": "sqlite-vec 的 vec0 表怎么写向量，bm25 结果如何和向量排名融合", "relevant_docs": ["mixed_01", "zh_01"]}
+{"query_id": "q_mix_02", "lang": "mixed", "text": "Kat Agent 在 zero-start 下的 tool evolution 和 parallel batch evolution", "relevant_docs": ["mixed_02", "zh_06"]}
+{"query_id": "q_mix_03", "lang": "mixed", "text": "HF_ENDPOINT 镜像下载 model_optimized.onnx 后是否离线可用", "relevant_docs": ["mixed_03", "zh_04"]}
+{"query_id": "q_mix_04", "lang": "mixed", "text": "jieba 预分词和 trigram 在中文 2 字词上的召回对比", "relevant_docs": ["mixed_04", "zh_02"]}

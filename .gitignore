@@ -16,6 +16,8 @@ static/browser_history/*.gif
 .venv
 venv/
 
+.workbuddy
+
 # Environment variables
 .env
 
@@ -46,3 +48,4 @@ legacy/
 
 *.log
 *.db*
+*.sqlite*
