@@ -16,7 +16,7 @@
 | LLM 适配 | `llm.py` | `ChatModel` 协议；配了真实模型走 ChatOpenAI，否则离线 `MockChatModel` | 2 |
 | 存储底座 | `storage/` | 单 SQLite 分表模拟 Redis + MySQL，内嵌 FTS5/vec0 | 1/2/3/4 |
 | 意图路由 | `router/` | 规则 + 精准/向量语义缓存 + 小模型分类；多轮改写 | 1 |
-| Agent Harness | `harness/` | 通用 ReAct 闭环、Top-K 动态加载、Tool 注册与重试 | 2 |
+| Agent Harness | `harness/` | LangGraph StateGraph ReAct 闭环、Top-K 动态加载、Tool 注册与重试 | 2 |
 | 记忆系统 | `memory/` | 短期会话 + 长期记忆、艾宾浩斯保鲜、离线整理、上下文预算 | 3 |
 | 知识链路 | `knowledge/` | 离线 Dump、混合检索、RRF、Small-to-Big、CRAG | 3/4 |
 
@@ -197,7 +197,30 @@ with LocalStore(cfg.db_path) as store:
 
 ### 4.3 通用用途（非客服）
 
-不使用 `AgenticPipeline`，直接用 `AgentRuntime` + 自己的 skills/tools 即可；`AgentRuntime` 不依赖意图路由、知识库或记忆表，是纯通用 ReAct 引擎。
+不使用 `AgenticPipeline`，直接用 `AgentRuntime` + 自己的 skills/tools 即可；`AgentRuntime` 不依赖意图路由、知识库或记忆表，是纯通用 LangGraph ReAct 引擎。
+
+### 4.4 LangGraph 进阶：checkpointer 与流式
+
+`AgentRuntime` 底层是 LangGraph `StateGraph`，节点为 `call_model`（LLM 决策）、`call_tools`（`SequentialToolNode` 执行工具）、`wrap_up`（预算耗尽时汇总），由 `should_continue` / `after_tools` 条件边控制循环。
+
+```python
+from langgraph.checkpoint.memory import InMemorySaver
+from src.agentic import AgenticConfig, ToolRegistry, AgentRuntime
+
+cfg = AgenticConfig.load()
+registry = ToolRegistry(cfg)
+# ... 注册 tools ...
+
+checkpointer = InMemorySaver()
+rt = AgentRuntime(cfg, registry, checkpointer=checkpointer)
+res = rt.run("北京今天多少度？", thread_id="user-1")  # 按 thread_id 持久化状态
+
+# 直接拿到编译后的 LangGraph 图，使用 stream / get_state 等原生能力
+graph = rt.build_graph(registry.list_schemas(), list(registry._tools), cfg.max_steps)
+print(sorted(graph.get_graph().nodes.keys()))   # ['__end__', '__start__', 'call_model', 'call_tools', 'wrap_up']
+```
+
+`run()` 仍兼容原有全部参数（`history` / `memories` / `skills` / `tool_names` / `max_steps` / `base_prompt`），并新增 `checkpointer` 与 `thread_id` 两个可选参数；不传时行为与改造前完全一致。
 
 ---
 
@@ -209,9 +232,10 @@ with LocalStore(cfg.db_path) as store:
    - 改写：指代补全、同义词替换、Step-forward；真实 LLM 下做语义改写，离线走规则。
 
 2. **Agent Harness 与 Runtime**（`harness/`）
-   - `Prompt Build → LLM → Tool Calling → State Update` 闭环，默认最多 `max_steps=8` 轮。
-   - 动态 Top-K 筛选 Memory / Skills / Tools；本地 Tool 与 MCP Tool 统一契约。
-   - 参数校验、指数退避重试、LLM 可插拔（异常降级），工具审计落 `tool_audit`。
+   - 基于 **LangGraph `StateGraph`** 实现 ReAct 闭环：`START → call_model → (should_continue) → call_tools → (after_tools) → call_model / wrap_up → END`，默认最多 `max_steps=8` 轮；`HarnessState` 用 `add_messages` reducer 累积消息。
+   - `ToolRegistry` 经 `StructuredTool` 适配为 `SequentialToolNode`（继承 LangGraph `ToolNode`、改为顺序执行以兼容单线程本地 SQLite 连接），保留参数校验、指数退避重试与 `tool_audit`；本地 Tool 与 MCP Tool 统一契约。
+   - 动态 Top-K 筛选 Memory / Skills / Tools；支持注入 `checkpointer`（如 `InMemorySaver`/`SqliteSaver`）与 `thread_id` 做多轮状态持久化，并暴露 `build_graph()` 供 `stream()` / `get_state()` 直接调用。
+   - LLM 可插拔（异常降级）；`AgentRuntime.run()` 对外签名与 `RunResult` 保持不变。
 
 3. **记忆系统与上下文管理**（`memory/`）
    - 短期记忆 = `turns` 表最近 N 轮；长期记忆 = `memories` 表。

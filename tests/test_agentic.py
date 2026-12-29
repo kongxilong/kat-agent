@@ -89,6 +89,30 @@ def test_runtime_react_loop(cfg, store):
     assert "年假" in res.answer or "资料" in res.answer
     assert "knowledge_search" in res.selected_tools
     assert len(res.traces) >= 1
+    assert any(t.tool_results and t.tool_results[0]["ok"] for t in res.traces)
+
+
+def test_runtime_langgraph_graph_and_checkpointer(cfg, store):
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    reg = ToolRegistry(cfg, store)
+    reg.register("knowledge_search", "检索知识库", lambda query: {"answer": f"资料：{query}"},
+                 keywords=["知识", "检索"])
+    cp = InMemorySaver()
+    rt = AgentRuntime(cfg, reg, checkpointer=cp)
+    graph = rt.build_graph(reg.list_schemas(), list(reg._tools), cfg.max_steps)
+    nodes = set(graph.get_graph().nodes)
+    assert {"call_model", "call_tools", "wrap_up", "__start__", "__end__"} <= nodes
+
+    res = rt.run("知识库里有年假规定吗？", thread_id="t-1")
+    assert "资料" in res.answer
+    assert len(list(cp.list({"configurable": {"thread_id": "t-1"}}))) >= 1
+    assert rt.stats()["graph"] == "LangGraph StateGraph"
+
+    # 预算上限=1 时仍执行工具并 wrap_up 收尾
+    res1 = rt.run("知识库里有年假规定吗？", max_steps=1)
+    assert "资料" in res1.answer
+    assert len(res1.traces) == 1
 
 
 def test_skills_top_k():
