@@ -30,9 +30,12 @@ from .llm import ChatModel, create_chat_model
 from .memory import MemoryManager
 from .observability import (
     EventReporter,
+    configure_logging,
     emit,
     get_reporter,
     make_reporter,
+    new_request_id,
+    new_session_id,
     preview,
     reset_reporter,
     set_reporter,
@@ -55,6 +58,9 @@ class PipelineResponse:
     latency_ms: float = 0.0
     meta: dict[str, Any] = field(default_factory=dict)
     run_id: str = ""
+    session_id: str = ""
+    conversation_id: str = ""
+    request_id: str = ""
 
 
 class AgenticPipeline:
@@ -68,6 +74,8 @@ class AgenticPipeline:
         extra_tools: bool = True,
     ):
         self.cfg = cfg or AgenticConfig.load()
+        if self.cfg.log_enabled:
+            configure_logging(self.cfg)
         self.store = store or LocalStore(self.cfg.db_path, dim=self.cfg.embed_dim)
         self.llm = llm or create_chat_model(self.cfg.llm)
         self.skills = skills if skills is not None else load_skills(self.cfg.skills_dir)
@@ -100,8 +108,13 @@ class AgenticPipeline:
 
         def create_ticket(question: str, user_id: str = "default") -> dict[str, Any]:
             tid = f"T{int(time.time() * 1000) % 100000000}"
-            self.store.add_turn("handoff_queue", "user", f"[{user_id}] {question}",
-                                meta={"ticket_id": tid})
+            rep = get_reporter()
+            self.store.add_turn(
+                "handoff_queue", "user", f"[{user_id}] {question}",
+                session_id=rep.session_id if rep else "",
+                request_id=rep.request_id if rep else "",
+                meta={"ticket_id": tid},
+            )
             return {"ticket_id": tid, "status": "已创建人工工单", "question": question}
 
         self.registry.register(
@@ -117,7 +130,9 @@ class AgenticPipeline:
         self,
         query: str,
         *,
-        conversation_id: str = "default",
+        conversation_id: str = "",
+        session_id: str = "",
+        request_id: str = "",
         user_id: str = "default",
         dept: str | None = None,
         use_cache: bool = True,
@@ -126,19 +141,41 @@ class AgenticPipeline:
         progress: Any = None,
         run_id: str = "",
     ) -> PipelineResponse:
+        """处理一次用户请求。
+
+        标识解析优先级：
+        - session_id：一次 CLI/API 会话；未显式传入时继承 reporter 或按 conversation_id 生成。
+        - conversation_id：业务层多轮上下文；未传入时默认等于 session_id（新会话天然隔离）。
+        - request_id：本次请求唯一标识；未传入则每次 handle 生成新 ID。
+        """
         t0 = time.perf_counter()
-        rep = reporter or get_reporter() or (
-            make_reporter(progress=progress, run_id=run_id)
-            if progress is not None
-            else make_reporter(run_id=run_id)
+        request_id = request_id or (reporter.request_id if reporter else "") or new_request_id()
+        session_id = (
+            session_id or (reporter.session_id if reporter else "")
+            or conversation_id or new_session_id()
         )
+        conversation_id = conversation_id or session_id
+        rep = reporter or get_reporter()
+        if rep is None:
+            rep = make_reporter(
+                progress=progress, run_id=run_id, session_id=session_id,
+                conversation_id=conversation_id, request_id=request_id, user_id=user_id,
+            )
+        elif reporter is not None:
+            # 显式传入的 reporter 同步本次请求标识（评测等场景按样本复用 reporter 实例）
+            rep.session_id = session_id
+            rep.conversation_id = conversation_id
+            rep.request_id = request_id
+            rep.user_id = user_id
         token = set_reporter(rep)
         try:
             rep.emit(
                 "query_received",
                 message="正在理解问题…",
                 query=query,
+                session_id=session_id,
                 conversation_id=conversation_id,
+                request_id=request_id,
                 user_id=user_id,
                 dept=dept or "",
                 use_cache=use_cache,
@@ -194,13 +231,16 @@ class AgenticPipeline:
                     )
                 self.store.add_turn(
                     conversation_id, "assistant", answer,
+                    session_id=session_id, request_id=request_id,
                     intent=decision.intent, rewritten_query=decision.rewritten_query,
                     meta={"skills": run.selected_skills, "tools": run.selected_tools},
                 )
 
             cache_hit = decision.cache_hit.level if decision.cache_hit else ""
             self.store.add_turn(
-                conversation_id, "user", query, intent=decision.intent,
+                conversation_id, "user", query,
+                session_id=session_id, request_id=request_id,
+                intent=decision.intent,
                 rewritten_query=decision.rewritten_query, cache_hit=cache_hit,
                 latency_ms=(time.perf_counter() - t0) * 1000,
             )
@@ -221,8 +261,15 @@ class AgenticPipeline:
                 rewritten_query=decision.rewritten_query,
                 cache_hit=cache_hit,
                 latency_ms=latency_ms,
-                meta={"dept": dept, "user_id": user_id, "conversation_id": conversation_id},
+                meta={
+                    "dept": dept, "user_id": user_id,
+                    "conversation_id": conversation_id, "session_id": session_id,
+                    "request_id": request_id,
+                },
                 run_id=rep.run_id,
+                session_id=session_id,
+                conversation_id=conversation_id,
+                request_id=request_id,
             )
         finally:
             reset_reporter(token)

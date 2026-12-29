@@ -63,6 +63,7 @@ python -m src.agentic.cli evaluate example/evaluation/samples.jsonl --json
 ```
 
 `--quality` 选项：`auto`（默认，满足条件自动启用 RAGAS，否则离线近似）、`ragas`、`offline`、`none`。
+`--session-id` 可指定本次评测会话 ID；每个样本自动分配独立 `request_id`，可用 `logs --session-id <id> --request-id <rid>` 回放单条样本的完整运行轨迹。
 
 输出示例：
 

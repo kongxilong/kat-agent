@@ -49,8 +49,34 @@ class LocalStore(LockedMethodsMixin):
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(ddl(dim))
         self.conn.commit()
+        self._migrate_trace_columns()
         # 统一检索底座：共享同一连接与线程锁，检索表由 ..retrieval.store.ddl 建好
         self.hybrid = HybridStore(conn=self.conn, dim=dim, lock=self._store_lock)
+
+    def _migrate_trace_columns(self) -> None:
+        """为旧库补齐 session_id / request_id 追踪列与索引（幂等）。"""
+        additions = {
+            "turns": {
+                "session_id": "TEXT NOT NULL DEFAULT ''",
+                "request_id": "TEXT NOT NULL DEFAULT ''",
+            },
+            "tool_audit": {
+                "session_id": "TEXT NOT NULL DEFAULT ''",
+                "conversation_id": "TEXT NOT NULL DEFAULT ''",
+                "request_id": "TEXT NOT NULL DEFAULT ''",
+            },
+        }
+        for table, cols in additions.items():
+            existing = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            for col, decl in cols.items():
+                if col not in existing:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+        self.conn.executescript("""
+            CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id, id);
+            CREATE INDEX IF NOT EXISTS idx_turns_request ON turns(request_id);
+            CREATE INDEX IF NOT EXISTS idx_tool_audit_request ON tool_audit(request_id);
+        """)
+        self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()
@@ -178,6 +204,8 @@ class LocalStore(LockedMethodsMixin):
         role: str,
         content: str,
         *,
+        session_id: str = "",
+        request_id: str = "",
         intent: str = "",
         rewritten_query: str = "",
         cache_hit: str = "",
@@ -186,11 +214,12 @@ class LocalStore(LockedMethodsMixin):
     ) -> int:
         self.upsert_conversation(conversation_id)
         cur = self.conn.execute(
-            """INSERT INTO turns (conversation_id, role, content, intent, rewritten_query,
-               cache_hit, latency_ms, meta_json, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO turns (conversation_id, session_id, request_id, role, content,
+               intent, rewritten_query, cache_hit, latency_ms, meta_json, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                conversation_id, role, content, intent, rewritten_query, cache_hit,
+                conversation_id, session_id, request_id, role, content,
+                intent, rewritten_query, cache_hit,
                 latency_ms, json.dumps(meta or {}, ensure_ascii=False), now_iso(),
             ),
         )
@@ -212,6 +241,13 @@ class LocalStore(LockedMethodsMixin):
         rows = self.conn.execute(sql, params).fetchall()
         result = [dict(r) for r in rows]
         return list(reversed(result)) if limit else result
+
+    def get_turns_by_request(self, request_id: str) -> list[dict[str, Any]]:
+        """按请求 ID 取出该次请求产生的全部轮次（通常为用户输入 + 回答）。"""
+        rows = self.conn.execute(
+            "SELECT * FROM turns WHERE request_id = ? ORDER BY id", (request_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     # ---------- MySQL mock：知识文档与切片 ----------
     def upsert_document(
@@ -345,19 +381,29 @@ class LocalStore(LockedMethodsMixin):
     def log_tool_call(
         self, tool_name: str, arguments: dict[str, Any], result: Any,
         *, success: bool = True, retries: int = 0, latency_ms: float = 0.0,
+        session_id: str = "", conversation_id: str = "", request_id: str = "",
     ) -> None:
         summary = str(result)
         if len(summary) > 500:
             summary = summary[:500] + "..."
         self.conn.execute(
-            """INSERT INTO tool_audit (tool_name, arguments_json, result_summary,
-               success, retries, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO tool_audit (session_id, conversation_id, request_id,
+               tool_name, arguments_json, result_summary, success, retries, latency_ms, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
+                session_id, conversation_id, request_id,
                 tool_name, json.dumps(arguments, ensure_ascii=False), summary,
                 1 if success else 0, retries, latency_ms, now_iso(),
             ),
         )
         self.conn.commit()
+
+    def get_tool_audit_by_request(self, request_id: str) -> list[dict[str, Any]]:
+        """按请求 ID 取出该次请求的工具审计记录。"""
+        rows = self.conn.execute(
+            "SELECT * FROM tool_audit WHERE request_id = ? ORDER BY id", (request_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def stats(self) -> dict[str, Any]:
         tables = [

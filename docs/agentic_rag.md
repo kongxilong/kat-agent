@@ -54,7 +54,7 @@
 | 表名 | 字段 | 用途 |
 |---|---|---|
 | `conversations` | `id(PK), user_id, title, status, created_at, updated_at` | 会话主表，一次多轮对话的唯一标识 |
-| `turns` | `id(PK), conversation_id, role, content, intent, rewritten_query, cache_hit, latency_ms, meta_json, created_at` | 每轮输入/回答、意图分类、改写结果、缓存命中与耗时 |
+| `turns` | `id(PK), conversation_id, session_id, request_id, role, content, intent, rewritten_query, cache_hit, latency_ms, meta_json, created_at` | 每轮输入/回答、所属会话/请求 ID、意图分类、改写结果、缓存命中与耗时 |
 | `documents` | `doc_id(PK), title, source, owner_dept, acl_json, lang, content_hash, status, version, created_at, updated_at` | 知识文档台账与权限；`content_hash` 用于分钟级增量判重 |
 | `chunks` | `chunk_id(PK), doc_id, seq, text, level, parent_chunk_id, fts_tokens, meta_json` | 分层切片正文：`level=0` 父块 / `level=1` 子块，Small-to-Big 靠 `parent_chunk_id`。**由 `retrieval.HybridStore` 定义** |
 | `chunks_fts` | `chunk_id UNINDEXED, doc_id UNINDEXED, fts_tokens` (FTS5) | BM25 关键词召回，与 `chunks.fts_tokens` 同一分词口径。**复用底座** |
@@ -64,7 +64,7 @@
 | `ingest_jobs` | `job_id(PK), mode, status, docs_added, docs_updated, docs_deleted, error, started_at, finished_at` | 离线入库任务记录（T+1 全量 / 分钟级增量） |
 | `memories` | `memory_id(PK), user_id, conversation_id, content, kind, importance, stability, difficulty, elapsed_days, last_review_at, next_review_at, repetition, retrievability, source, meta_json, created_at` | 长期记忆与艾宾浩斯保鲜字段 |
 | `maintenance_log` | `id(PK), action, affected, details_json, created_at` | 离线整理（衰减、遗忘淘汰、缓存清理）日志 |
-| `tool_audit` | `id(PK), tool_name, arguments_json, result_summary, success, retries, latency_ms, created_at` | 每次工具调用的参数、重试次数与耗时审计 |
+| `tool_audit` | `id(PK), session_id, conversation_id, request_id, tool_name, arguments_json, result_summary, success, retries, latency_ms, created_at` | 每次工具调用的会话/请求 ID、参数、重试次数与耗时审计 |
 
 运行 `python -m src.agentic.cli tables` 可在终端打印上述逐表说明；`TABLE_DOCS` 字典是单一事实来源。
 
@@ -165,6 +165,12 @@ AGENTIC:
 # 查看 Agent 结构化运行日志（query / LLM / tool calling / 窗口截断等关键位置）
 .venv/bin/python -m src.agentic.cli logs --limit 30
 .venv/bin/python -m src.agentic.cli logs --name context_compress --json
+.venv/bin/python -m src.agentic.cli logs --session-id sess_xxx --json   # 只看某次会话
+.venv/bin/python -m src.agentic.cli logs --request-id req_xxx --json   # 只看某次请求
+
+# 显式指定会话 ID；repl 每轮输入自动生成独立 request_id
+.venv/bin/python -m src.agentic.cli repl --session-id sess_customer_01
+.venv/bin/python -m src.agentic.cli chat "年假怎么申请？" --session-id sess_customer_01
 
 # 全局运行控制：关闭 spinner / 调整日志级别与目录
 .venv/bin/python -m src.agentic.cli --no-spinner --log-level DEBUG --log-dir data/logs chat "年假怎么申请？"
@@ -283,7 +289,20 @@ print(res.interrupted, res.context_stats)  # {'summarized': ..., 'tokens': ..., 
 ### 4.6 终端 Spinner、运行日志与评测
 
 - **Spinner**（`harness/spinner.py`）：对齐原 CLI 的 `_Spinner`（`| / - \` 动画、TTY 检测、终端宽度截断、清行），改为线程驱动以适配同步 CLI，支持 `with Spinner(...) / async with` 与 `update(message)`；`spinner.on_event` 可直接订阅运行事件，在 `chat / repl / ingest / demo / search / maintain / benchmark / evaluate` 中按阶段动态更新文案。配置 `AGENTIC.spinner` 或 `KAT_AGENTIC_SPINNER=0` / `--no-spinner` 关闭。
-- **运行日志**（`observability.py`）：一次运行内通过 ContextVar 传递 `EventReporter`，在 query 接收、意图路由、语义缓存、记忆加载、LLM 执行/失败/fallback、工具批次与单次调用（含重试/超时）、token 窗口压缩（工具预览/轮次截断/历史摘要）、检索、CRAG 自反思、中断与最终结果等关键位置统一发射事件。写入 `data/logs/agentic.log`（可读滚动日志）与 `data/logs/agentic_events.jsonl`（结构化 JSONL，每行一带 `run_id/step/ts/data`）；`log_*` 配置项与 `--log-level / --log-dir / --log-json / --log-console / --no-log` 控制输出，`logs` 子命令可检索查看。
+- **运行日志**（`observability.py`）：一次运行内通过 ContextVar 传递 `EventReporter`，在 query 接收、意图路由、语义缓存、记忆加载、LLM 执行/失败/fallback、工具批次与单次调用（含重试/超时）、token 窗口压缩（工具预览/轮次截断/历史摘要）、检索、CRAG 自反思、中断与最终结果等关键位置统一发射事件。写入 `data/logs/agentic.log`（可读滚动日志）与 `data/logs/agentic_events.jsonl`（结构化 JSONL，每行一带 `session_id/conversation_id/request_id/run_id/step/ts/data`）；`log_*` 配置项与 `--log-level / --log-dir / --log-json / --log-console / --no-log` 控制输出，`logs` 子命令支持按 `--session-id / --conversation-id / --request-id / --run-id / --name` 过滤。
+
+#### 会话 / 请求标识分层设计
+
+| 标识 | 粒度 | 生成时机 | 作用 |
+|---|---|---|---|
+| `session_id` | 一次 CLI 进程 / API 连接会话 | `repl` 启动、`chat`/`demo`/`evaluate` 每次调用（可由 `--session-id` 指定） | 日志顶层字段，区分不同次 CLI 会话；默认同时作为 `conversation_id` |
+| `conversation_id` | 业务层多轮对话 / 记忆范围 | 未显式指定时默认等于 `session_id` | `conversations` / `turns` 的业务主键；显式 `--conversation-id` 可在**新会话续接旧对话**，此时与 `session_id` 分离 |
+| `request_id` | 会话内每次用户输入 / 单次请求 | `repl` 每轮输入、`chat` 每次调用、`demo` 每个问题、`evaluate` 每个样本 | 贯穿 query→路由→缓存→记忆→Agent→落库全链路；写入 `turns` / `tool_audit` 与每条日志事件 |
+| `run_id` | Agent 运行时一次 LangGraph 闭环 | `EventReporter` 创建时默认取 `request_id` | Harness 执行与 checkpointer `thread_id`；默认与 `request_id` 1:1，同请求内多次运行可显式分离而共享 `request_id` |
+
+- **概念关系**：`conversation_id` 与 `session_id` 语义不同（业务记忆 vs 进程会话），但 CLI 默认 1:1；`run_id` 与 `request_id` 语义不同（Agent 执行 vs 用户请求），默认 1:1。
+- **CLI 交互**：`repl` 启动打印 `session_id`（`/session` 查看、`/session <id>` 续接、`/new` 开启新会话）；每轮回答打印 `request=req_...`。
+- **关联方式**：`logs --session-id <sid>` 看一次会话所有请求，`logs --request-id <rid>` 看单次请求完整执行轨迹；`store.get_turns_by_request(rid)` / `store.get_tool_audit_by_request(rid)` 可把日志与数据库轮次、工具审计对齐。旧库打开时自动补 `session_id` / `request_id` 列与索引。
 - **RAGAS 与过程评测**（`evaluation/`，详见 `docs/evaluation.md`）：`evaluate` 子命令支持 `MRR@K / Recall@K / nDCG@K / Precision@K / Hit@K / MAP@K` 过程指标与 RAGAS 结果指标；未配置真实 LLM 时自动降级为离线启发式近似并明确标注。
 
 ```python

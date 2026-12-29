@@ -61,6 +61,7 @@ class Spinner:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._message = ""
+        self._last_rendered = ""
         self._last_len = 0
 
     def is_running(self) -> bool:
@@ -91,6 +92,12 @@ class Spinner:
             thread = self._thread
             self._thread = None
         thread.join(timeout=max(0.2, self._interval * 3))
+        # 最后一次 update 可能来不及被后台线程渲染，补绘一次确保阶段文案不丢失
+        if self._message and self._message != self._last_rendered:
+            line = f"{self._message} {FRAMES[0]}"
+            self._stream.write("\r" + line)
+            self._stream.flush()
+            self._last_len = max(self._last_len, len(line))
         self._clear_line()
 
     def _spin(self) -> None:
@@ -98,6 +105,7 @@ class Spinner:
         while True:
             with self._lock:
                 msg = self._message
+            self._last_rendered = msg
             line = f"{msg} {FRAMES[idx % len(FRAMES)]}"
             self._stream.write("\r" + line)
             self._stream.flush()

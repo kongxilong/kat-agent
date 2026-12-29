@@ -39,8 +39,8 @@ TABLE_DOCS: dict[str, dict[str, str]] = {
     },
     "turns": {
         "role": "MySQL mock · 对话轮次流水",
-        "columns": "id(PK), conversation_id, role, content, intent, rewritten_query, cache_hit, latency_ms, meta_json, created_at",
-        "usage": "记录每轮原始输入/回答、意图分类、改写结果、缓存命中与耗时，供多轮改写和审计。",
+        "columns": "id(PK), conversation_id, session_id, request_id, role, content, intent, rewritten_query, cache_hit, latency_ms, meta_json, created_at",
+        "usage": "记录每轮原始输入/回答、所属会话/请求 ID、意图分类、改写结果、缓存命中与耗时，供多轮改写和审计。",
     },
     "documents": {
         "role": "MySQL mock · 知识文档台账",
@@ -79,8 +79,8 @@ TABLE_DOCS: dict[str, dict[str, str]] = {
     },
     "tool_audit": {
         "role": "MySQL mock · 工具调用审计",
-        "columns": "id(PK), tool_name, arguments_json, result_summary, success, retries, latency_ms, created_at",
-        "usage": "记录每次 Tool Calling 的参数、重试次数与耗时，用于稳定性观测。",
+        "columns": "id(PK), session_id, conversation_id, request_id, tool_name, arguments_json, result_summary, success, retries, latency_ms, created_at",
+        "usage": "记录每次 Tool Calling 的会话/请求 ID、参数、重试次数与耗时，可与运行日志按 request_id 关联。",
     },
 }
 
@@ -120,6 +120,8 @@ def ddl(dim: int = 512) -> str:
     CREATE TABLE IF NOT EXISTS turns (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         conversation_id TEXT NOT NULL,
+        session_id TEXT NOT NULL DEFAULT '',
+        request_id TEXT NOT NULL DEFAULT '',
         role TEXT NOT NULL,
         content TEXT NOT NULL,
         intent TEXT NOT NULL DEFAULT '',
@@ -171,6 +173,9 @@ def ddl(dim: int = 512) -> str:
     );
     CREATE TABLE IF NOT EXISTS tool_audit (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL DEFAULT '',
+        conversation_id TEXT NOT NULL DEFAULT '',
+        request_id TEXT NOT NULL DEFAULT '',
         tool_name TEXT NOT NULL,
         arguments_json TEXT NOT NULL DEFAULT '{{}}',
         result_summary TEXT NOT NULL DEFAULT '',

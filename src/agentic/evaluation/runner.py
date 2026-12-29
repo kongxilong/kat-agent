@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Iterable, Sequence
 
 from ..config import AgenticConfig
-from ..observability import AgentEvent, EventReporter, get_reporter
+from ..observability import AgentEvent, EventReporter, get_reporter, new_request_id
 from .dataset import EvalSample, samples_to_qrels, samples_to_retrieved
 from .metrics import compute_process_metrics, dedupe_doc_ids
 from .ragas_adapter import is_ragas_available, run_offline_quality, run_ragas
@@ -154,12 +154,13 @@ def evaluate_pipeline(
     metric_names: Iterable[str] | None = None,
     use_cache: bool = False,
     progress: Callable[[Any], None] | None = None,
+    parent: Any = None,
 ) -> EvalReport:
     """跑完整 AgenticPipeline，按运行事件抽取过程指标 + RAGAS 结果指标。"""
     t0 = time.perf_counter()
     cfg = pipe.cfg
     backend, notice = _resolve_quality_backend(quality_backend, cfg)
-    parent = get_reporter()
+    parent = parent or get_reporter()
     all_events: list[Any] = []
     enriched: list[EvalSample] = []
 
@@ -167,7 +168,12 @@ def evaluate_pipeline(
         if parent:
             parent.emit("evaluate", message=f"评测 {i}/{len(samples)}：{sample.query[:40]}",
                         index=i, total=len(samples), query=sample.query)
-        rep = EventReporter(progress=progress)
+        rep = EventReporter(
+            session_id=parent.session_id if parent else "",
+            conversation_id=parent.conversation_id if parent else "",
+            request_id=new_request_id(),
+            progress=progress,
+        )
         resp = pipe.handle(sample.query, use_cache=use_cache, reporter=rep)
         doc_ids, contexts = _from_events(rep.events)
         all_events.extend(rep.events)
@@ -214,12 +220,13 @@ def evaluate_retriever(
     cfg: AgenticConfig | None = None,
     metric_names: Iterable[str] | None = None,
     progress: Callable[[Any], None] | None = None,
+    parent: Any = None,
 ) -> EvalReport:
     """只跑检索链路，快速计算 MRR@K / Recall@K / nDCG@K 等过程指标。"""
     t0 = time.perf_counter()
     cfg = cfg or getattr(retriever, "cfg", None) or AgenticConfig.load()
     backend, notice = _resolve_quality_backend(quality_backend, cfg)
-    parent = get_reporter()
+    parent = parent or get_reporter()
     enriched: list[EvalSample] = []
 
     for i, sample in enumerate(samples, 1):

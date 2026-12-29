@@ -3,7 +3,13 @@
 """Agent 运行可观测性：统一事件上报、结构化运行日志与进度订阅。
 
 一次运行（Pipeline.handle / AgentRuntime.run）内，各组件通过 ContextVar 获取当前
-EventReporter，统一发出带 run_id / step / 时间戳的事件：
+EventReporter，统一发出带 session_id / conversation_id / request_id / run_id /
+step / 时间戳的事件：
+
+    session_id      一次 CLI/API 会话（进程级）标识，可跨多次请求
+    conversation_id 业务层多轮对话标识（默认等于 session_id，可显式指定以续聊）
+    request_id      该会话内每次用户输入/单次请求的唯一标识
+    run_id          单轮 Agent 运行时（LangGraph）标识，默认与 request_id 一致
 
     query_received / route_decision / cache_hit / memory_context
     llm_start / llm_end / llm_error / llm_fallback
@@ -46,6 +52,16 @@ def new_run_id() -> str:
     return f"run_{time.strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
 
 
+def new_session_id() -> str:
+    """一次 CLI/API 会话的进程级标识。"""
+    return f"sess_{time.strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
+
+
+def new_request_id() -> str:
+    """同一会话内每次用户请求的唯一标识。"""
+    return f"req_{time.strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
+
+
 def preview(value: Any, limit: int = 500) -> str:
     """把任意对象转成有长度上限的日志预览，避免记录敏感信息或超大 payload。"""
     if value is None:
@@ -71,6 +87,10 @@ class AgentEvent:
     message: str = ""
     data: dict[str, Any] = field(default_factory=dict)
     ts: float = field(default_factory=time.time)
+    session_id: str = ""
+    conversation_id: str = ""
+    request_id: str = ""
+    user_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
@@ -85,16 +105,29 @@ class EventReporter:
         self,
         *,
         run_id: str = "",
+        session_id: str = "",
+        conversation_id: str = "",
+        request_id: str = "",
+        user_id: str = "",
         event_logger: "EventLogger | None" = None,
         progress: Callable[[AgentEvent], None] | None = None,
     ):
-        self.run_id = run_id or new_run_id()
+        self.session_id = session_id
+        self.conversation_id = conversation_id
+        self.request_id = request_id or new_request_id()
+        self.user_id = user_id
+        # 单次请求默认只跑一次 Agent，run_id 与 request_id 对齐；显式传入可分离
+        self.run_id = run_id or self.request_id
         self.event_logger = event_logger
         self.progress = progress
         self.events: list[AgentEvent] = []
 
     def emit(self, name: str, *, message: str = "", step: int = 0, **data: Any) -> AgentEvent:
-        ev = AgentEvent(name=name, run_id=self.run_id, step=step, message=message, data=data)
+        ev = AgentEvent(
+            name=name, run_id=self.run_id, step=step, message=message, data=data,
+            session_id=self.session_id, conversation_id=self.conversation_id,
+            request_id=self.request_id, user_id=self.user_id,
+        )
         self.events.append(ev)
         if self.event_logger is not None:
             self.event_logger.log(ev)
@@ -166,20 +199,23 @@ class EventLogger:
         self.preview_chars = cfg.log_preview_chars if preview_chars is None else preview_chars
         self.text_path = self.log_dir / "agentic.log"
         self.jsonl_path = self.log_dir / "agentic_events.jsonl"
+        # 每个 EventLogger 独立持有 Logger，避免多实例（如不同 log_dir）互相覆盖 handler
+        self._logger = logging.getLogger(f"kat.agentic.{id(self):x}")
+        self._lock = threading.RLock()
         self._configured = False
         if self.enabled:
             self._configure()
 
     def _configure(self) -> None:
-        with _DEFAULT_LOCK:
+        with self._lock:
             if self._configured:
                 return
             self.log_dir.mkdir(parents=True, exist_ok=True)
-            logger.setLevel(getattr(logging, self.log_level, logging.INFO))
-            logger.propagate = False
+            self._logger.setLevel(getattr(logging, self.log_level, logging.INFO))
+            self._logger.propagate = False
             # 清理旧 handler，确保重复 configure 不产生重复输出
-            for h in list(logger.handlers):
-                logger.removeHandler(h)
+            for h in list(self._logger.handlers):
+                self._logger.removeHandler(h)
                 h.close()
             fmt = (
                 "%(asctime)s | %(levelname)-7s | %(message)s"
@@ -191,12 +227,12 @@ class EventLogger:
                 self.text_path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
             )
             text_handler.setFormatter(formatter)
-            logger.addHandler(text_handler)
-            logger.addHandler(_JsonLineHandler(self.jsonl_path))
+            self._logger.addHandler(text_handler)
+            self._logger.addHandler(_JsonLineHandler(self.jsonl_path))
             if self.console:
                 stream = logging.StreamHandler()
                 stream.setFormatter(formatter)
-                logger.addHandler(stream)
+                self._logger.addHandler(stream)
             self._configured = True
 
     def log(self, ev: AgentEvent) -> None:
@@ -206,11 +242,17 @@ class EventLogger:
             self._configure()
         data = {k: preview(v, self.preview_chars) for k, v in ev.data.items()}
         summary = " | ".join(f"{k}={v}" for k, v in data.items() if v != "")
-        head = f"[{ev.run_id}] step={ev.step} {ev.name}"
+        ids = " ".join(
+            f"{k}={v}" for k, v in (
+                ("session", ev.session_id), ("conv", ev.conversation_id),
+                ("req", ev.request_id), ("run", ev.run_id),
+            ) if v
+        )
+        head = f"[{ids}] step={ev.step} {ev.name}"
         if ev.message:
             head += f" ({ev.message})"
-        record = logger.makeRecord(
-            name=logger.name,
+        record = self._logger.makeRecord(
+            name=self._logger.name,
             level=logging.INFO,
             fn=__file__,
             lno=0,
@@ -221,15 +263,30 @@ class EventLogger:
         record.agent_event = AgentEvent(
             name=ev.name, run_id=ev.run_id, step=ev.step,
             message=ev.message, data=data, ts=ev.ts,
+            session_id=ev.session_id, conversation_id=ev.conversation_id,
+            request_id=ev.request_id, user_id=ev.user_id,
         )
-        logger.handle(record)
+        self._logger.handle(record)
 
     def read_events(
-        self, limit: int = 50, *, name: str | None = None, run_id: str | None = None
+        self,
+        limit: int = 50,
+        *,
+        name: str | None = None,
+        run_id: str | None = None,
+        session_id: str | None = None,
+        conversation_id: str | None = None,
+        request_id: str | None = None,
+        user_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """读取最近的 JSONL 事件（供 CLI logs 子命令或离线分析使用）。"""
         if not self.jsonl_path.exists():
             return []
+        filters = {
+            "name": name, "run_id": run_id, "session_id": session_id,
+            "conversation_id": conversation_id, "request_id": request_id,
+            "user_id": user_id,
+        }
         lines = self.jsonl_path.read_text(encoding="utf-8").splitlines()
         out: list[dict[str, Any]] = []
         for line in reversed(lines):
@@ -237,9 +294,7 @@ class EventLogger:
                 item = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if name and item.get("name") != name:
-                continue
-            if run_id and item.get("run_id") != run_id:
+            if any(val and item.get(key) != val for key, val in filters.items()):
                 continue
             out.append(item)
             if len(out) >= limit:
@@ -265,6 +320,10 @@ def get_event_logger() -> EventLogger:
 def make_reporter(
     *,
     run_id: str = "",
+    session_id: str = "",
+    conversation_id: str = "",
+    request_id: str = "",
+    user_id: str = "",
     progress: Callable[[AgentEvent], None] | None = None,
     log_dir: str | Path | None = None,
     enabled: bool | None = None,
@@ -277,7 +336,11 @@ def make_reporter(
         )
         if enabled is True and not event_logger.enabled:
             event_logger = EventLogger(log_dir=log_dir, enabled=True)
-    return EventReporter(run_id=run_id, event_logger=event_logger, progress=progress)
+    return EventReporter(
+        run_id=run_id, session_id=session_id, conversation_id=conversation_id,
+        request_id=request_id, user_id=user_id,
+        event_logger=event_logger, progress=progress,
+    )
 
 
 def progress_from_callback(fn: Callable[[str], None]) -> Callable[[AgentEvent], None]:

@@ -60,6 +60,7 @@ AGENTIC:
   db_path: data/agentic.sqlite
   skills_dir: example/agentic/skills
   # 运行日志：文本滚动日志 + JSONL 事件流（data/logs/agentic.log, agentic_events.jsonl）
+  # 每条事件带 session_id / conversation_id / request_id / run_id，可用 CLI logs 按层级过滤
   log_enabled: true
   log_dir: data/logs
   log_level: INFO

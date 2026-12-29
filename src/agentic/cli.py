@@ -16,7 +16,13 @@ from .config import AgenticConfig
 from .harness import Spinner, load_skills
 from .knowledge import KnowledgeIngestor
 from .memory import MemoryManager
-from .observability import configure_logging, get_event_logger
+from .observability import (
+    EventReporter,
+    configure_logging,
+    get_event_logger,
+    new_request_id,
+    new_session_id,
+)
 from .pipeline import AgenticPipeline
 from .storage import LocalStore, TABLE_DOCS
 
@@ -47,14 +53,17 @@ def _build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("chat", help="单轮问答（带意图路由/缓存/记忆）")
     _add_db_arg(s)
     s.add_argument("query")
-    s.add_argument("--conversation-id", default="default")
+    s.add_argument("--session-id", default=None, help="会话 ID（不填自动生成）")
+    s.add_argument("--conversation-id", default=None, help="业务会话 ID（不填则等于 session-id）")
+    s.add_argument("--request-id", default=None, help="本次请求 ID（不填自动生成）")
     s.add_argument("--user-id", default="default")
     s.add_argument("--dept", default=None)
     s.add_argument("--no-cache", action="store_true")
 
     s = sub.add_parser("repl", help="多轮交互式对话")
     _add_db_arg(s)
-    s.add_argument("--conversation-id", default="default")
+    s.add_argument("--session-id", default=None, help="会话 ID（不填启动时自动生成）")
+    s.add_argument("--conversation-id", default=None, help="业务会话 ID（不填则等于 session-id）")
     s.add_argument("--user-id", default="default")
 
     s = sub.add_parser("maintain", help="离线记忆整理与过期缓存清理")
@@ -69,6 +78,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("demo", help="运行内置端到端演示（入库+问答+路由+记忆）")
     _add_db_arg(s)
+    s.add_argument("--session-id", default=None, help="演示会话 ID（不填自动生成）")
 
     s = sub.add_parser("search", help="直接检索知识库（混合/文本/语义 + 模型精排）")
     _add_db_arg(s)
@@ -97,12 +107,16 @@ def _build_parser() -> argparse.ArgumentParser:
     s.add_argument("--limit", type=int, default=None)
     s.add_argument("--no-cache", action="store_true", help="pipeline 模式关闭语义缓存")
     s.add_argument("--save", default=None, help="保存评测报告 JSON 到指定路径")
+    s.add_argument("--session-id", default=None, help="评测会话 ID（不填自动生成）")
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("logs", help="查看 Agent 结构化运行日志")
     s.add_argument("--limit", type=int, default=30)
     s.add_argument("--name", default=None, help="按事件名过滤（如 llm_start / tool_call_start）")
     s.add_argument("--run-id", default=None)
+    s.add_argument("--session-id", default=None, help="按会话 ID 过滤")
+    s.add_argument("--conversation-id", default=None, help="按业务会话 ID 过滤")
+    s.add_argument("--request-id", default=None, help="按请求 ID 过滤")
     s.add_argument("--json", action="store_true")
 
     return p
@@ -155,12 +169,17 @@ def cmd_ingest(args: argparse.Namespace) -> None:
 def cmd_chat(args: argparse.Namespace) -> None:
     cfg = _cfg(args)
     pipe = AgenticPipeline(cfg)
+    sid = args.session_id or new_session_id()
+    rid = args.request_id or new_request_id()
+    conv = args.conversation_id or sid
     with _spinner(cfg, "正在理解问题…") as sp:
         resp = pipe.handle(
-            args.query, conversation_id=args.conversation_id, user_id=args.user_id,
-            dept=args.dept, use_cache=not args.no_cache, progress=sp.on_event,
+            args.query, conversation_id=conv, session_id=sid, request_id=rid,
+            user_id=args.user_id, dept=args.dept,
+            use_cache=not args.no_cache, progress=sp.on_event,
         )
-    print(f"[{resp.intent} | {resp.route_reason} | cache={resp.cache_hit or '-'} | {resp.latency_ms:.0f}ms]")
+    print(f"[{resp.intent} | {resp.route_reason} | cache={resp.cache_hit or '-'} | "
+          f"session={sid} | request={rid} | {resp.latency_ms:.0f}ms]")
     print(resp.answer)
     if resp.rewritten_query != resp.query:
         print(f"(rewritten: {resp.rewritten_query})")
@@ -169,7 +188,10 @@ def cmd_chat(args: argparse.Namespace) -> None:
 def cmd_repl(args: argparse.Namespace) -> None:
     cfg = _cfg(args)
     pipe = AgenticPipeline(cfg)
-    print("Kat Agentic RAG 多轮对话。输入 /exit 退出，/stats 查看统计。")
+    sid = args.session_id or new_session_id()
+    conv = args.conversation_id or sid
+    print(f"Kat Agentic RAG 多轮对话 | session_id={sid} | conversation_id={conv}")
+    print("输入 /exit 退出，/stats 查看统计，/session 查看会话，/session <id> 切换会话，/new 开启新会话。")
     while True:
         try:
             q = input(">>> ").strip()
@@ -182,12 +204,28 @@ def cmd_repl(args: argparse.Namespace) -> None:
         if q == "/stats":
             print(json.dumps(pipe.store.stats(), ensure_ascii=False))
             continue
+        if q == "/new":
+            sid = new_session_id()
+            conv = sid
+            print(f"[new session] session_id={sid} | conversation_id={conv}")
+            continue
+        if q.startswith("/session"):
+            parts = q.split(maxsplit=1)
+            if len(parts) > 1:
+                sid = parts[1].strip()
+                conv = sid
+                print(f"[resume session] session_id={sid} | conversation_id={conv}")
+            else:
+                print(f"[session] session_id={sid} | conversation_id={conv}")
+            continue
+        rid = new_request_id()
         with _spinner(cfg, "正在理解问题…") as sp:
             resp = pipe.handle(
-                q, conversation_id=args.conversation_id, user_id=args.user_id,
-                progress=sp.on_event,
+                q, conversation_id=conv, session_id=sid, request_id=rid,
+                user_id=args.user_id, progress=sp.on_event,
             )
-        print(f"[{resp.intent} | {resp.route_reason} | cache={resp.cache_hit or '-'}] {resp.answer}")
+        print(f"[{resp.intent} | {resp.route_reason} | cache={resp.cache_hit or '-'} | "
+              f"request={rid}] {resp.answer}")
 
 
 def cmd_maintain(args: argparse.Namespace) -> None:
@@ -226,7 +264,8 @@ def cmd_demo(args: argparse.Namespace) -> None:
     pipe = AgenticPipeline(cfg)
     with _spinner(cfg, "演示知识入库中…"):
         rep = pipe.ingestor.ingest_dir(kb, mode="full")
-    print(f"[demo] 入库 {rep.added} 篇文档 / {rep.chunks} 个切片")
+    sid = args.session_id or new_session_id()
+    print(f"[demo] 入库 {rep.added} 篇文档 / {rep.chunks} 个切片 | session_id={sid}")
     for q in [
         "你好",
         "年假怎么申请？",
@@ -235,11 +274,13 @@ def cmd_demo(args: argparse.Namespace) -> None:
         "我要转人工投诉",
         "订单 ORD1001 发货了吗？",
     ]:
+        rid = new_request_id()
         with _spinner(cfg, "正在理解问题…") as sp:
             r = pipe.handle(
-                q, conversation_id="demo_conv", user_id="demo_user", progress=sp.on_event
+                q, conversation_id="demo_conv", session_id=sid, request_id=rid,
+                user_id="demo_user", progress=sp.on_event,
             )
-        print(f"\nQ: {q}")
+        print(f"\nQ: {q}  (request_id={rid})")
         print(f"  intent={r.intent} reason={r.route_reason} cache={r.cache_hit or '-'} rewritten={r.rewritten_query}")
         print(f"  A: {r.answer[:220].replace(chr(10), ' ')}")
     print("\n[demo] 库统计:", json.dumps(pipe.store.stats(), ensure_ascii=False))
@@ -318,12 +359,19 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
     cfg = _cfg(args)
     samples = load_eval_jsonl(args.dataset, limit=args.limit)
     ks = [int(x.strip()) for x in args.ks.split(",") if x.strip()]
+    sid = args.session_id or new_session_id()
     with _spinner(cfg, "RAG 评测中…") as sp:
+        parent = EventReporter(
+            session_id=sid,
+            conversation_id=f"eval_{sid}",
+            request_id=new_request_id(),
+            progress=sp.on_event,
+        )
         if args.mode == "pipeline":
             pipe = AgenticPipeline(cfg)
             report = evaluate_pipeline(
                 pipe, samples, ks=ks, quality_backend=args.quality,
-                use_cache=not args.no_cache, progress=sp.on_event,
+                use_cache=not args.no_cache, progress=sp.on_event, parent=parent,
             )
         else:
             from .knowledge import HybridRetriever
@@ -331,7 +379,7 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
             with LocalStore(cfg.db_path, dim=cfg.embed_dim) as store:
                 report = evaluate_retriever(
                     HybridRetriever(cfg, store), samples, ks=ks,
-                    quality_backend="none", progress=sp.on_event,
+                    quality_backend="none", progress=sp.on_event, parent=parent,
                 )
             if args.quality != "none":
                 enriched = [EvalSample(**s) for s in report.samples]
@@ -349,7 +397,8 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
     if args.json:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
         return
-    print(f"[evaluate] mode={report.mode} samples={len(samples)} quality_backend={report.quality_backend}")
+    print(f"[evaluate] mode={report.mode} samples={len(samples)} "
+          f"quality_backend={report.quality_backend} session_id={sid}")
     metrics = report.process.get("metrics", {})
     print("  过程指标: " + " ".join(f"{k}={v:.4f}" for k, v in metrics.items()))
     qm = report.quality.get("metrics", {})
@@ -363,14 +412,20 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
 def cmd_logs(args: argparse.Namespace) -> None:
     cfg = _cfg(args)
     events = get_event_logger().read_events(
-        limit=args.limit, name=args.name, run_id=args.run_id
+        limit=args.limit, name=args.name, run_id=args.run_id,
+        session_id=args.session_id, conversation_id=args.conversation_id,
+        request_id=args.request_id,
     )
     if args.json:
         print(json.dumps(events, ensure_ascii=False, indent=2))
         return
     for ev in events:
         data = " | ".join(f"{k}={v}" for k, v in ev.get("data", {}).items() if v != "")
-        print(f"{ev.get('time', '')} [{ev.get('run_id', '')}] {ev.get('name', '')} | {data}")
+        ids = " ".join(
+            f"{k}={ev.get(k)}" for k in ("session_id", "conversation_id", "request_id", "run_id")
+            if ev.get(k)
+        )
+        print(f"{ev.get('time', '')} [{ids}] {ev.get('name', '')} | {data}")
 
 
 def main() -> None:

@@ -47,6 +47,7 @@ from ..config import AgenticConfig
 from ..llm import ChatModel, FallbackChatModel, LLMResponse, create_chat_model
 from ..observability import (
     EventReporter,
+    configure_logging,
     emit,
     get_reporter,
     make_reporter,
@@ -217,6 +218,8 @@ class AgentRuntime:
         interrupt: InterruptController | None = None,
     ):
         self.cfg = cfg or AgenticConfig.load()
+        if self.cfg.log_enabled:
+            configure_logging(self.cfg)
         self.registry = registry or ToolRegistry(self.cfg)
         primary = llm or create_chat_model(self.cfg.llm)
         if backup_llms:
@@ -567,16 +570,26 @@ class AgentRuntime:
         reporter: EventReporter | None = None,
         progress: Any = None,
         run_id: str = "",
+        session_id: str = "",
+        conversation_id: str = "",
+        request_id: str = "",
+        user_id: str = "",
     ) -> RunResult:
         """执行一次 LangGraph ReAct 闭环。"""
         t0 = time.perf_counter()
         rep = reporter or (
             get_reporter()
             if progress is None
-            else make_reporter(progress=progress, run_id=run_id)
+            else make_reporter(
+                progress=progress, run_id=run_id, session_id=session_id,
+                conversation_id=conversation_id, request_id=request_id, user_id=user_id,
+            )
         )
         if rep is None:
-            rep = make_reporter(run_id=run_id)
+            rep = make_reporter(
+                run_id=run_id, session_id=session_id,
+                conversation_id=conversation_id, request_id=request_id, user_id=user_id,
+            )
         token = set_reporter(rep)
         controller = interrupt or self.interrupt
         if interrupt is not None:

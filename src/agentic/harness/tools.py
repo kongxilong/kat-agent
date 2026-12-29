@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..config import AgenticConfig
-from ..observability import emit
+from ..observability import emit, get_reporter
 from ..storage import LocalStore
 
 logger = logging.getLogger(__name__)
@@ -218,8 +218,14 @@ class ToolRegistry:
         if self.store is None:
             return
         try:
-            self.store.log_tool_call(name, args, result, success=success,
-                                     retries=retries, latency_ms=latency_ms)
+            rep = get_reporter()
+            self.store.log_tool_call(
+                name, args, result, success=success,
+                retries=retries, latency_ms=latency_ms,
+                session_id=rep.session_id if rep else "",
+                conversation_id=rep.conversation_id if rep else "",
+                request_id=rep.request_id if rep else "",
+            )
         except Exception as exc:  # pragma: no cover
             logger.debug("tool audit failed: %s", exc)
 
