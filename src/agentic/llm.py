@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Protocol
@@ -77,6 +78,10 @@ class OpenAIChatModel:
         self.tools = tools or []
         self._base = self._make_client()
 
+    @property
+    def model_name(self) -> str:
+        return self.cfg.model
+
     def _make_client(self):
         from langchain_openai import ChatOpenAI
 
@@ -120,6 +125,10 @@ class MockChatModel:
     def __init__(self, cfg: LLMConfig | None = None, tools: list[dict[str, Any]] | None = None):
         self.cfg = cfg or LLMConfig()
         self.tools = tools or []
+
+    @property
+    def model_name(self) -> str:
+        return self.cfg.model or "mock"
 
     def bind_tools(self, tools: Iterable[dict[str, Any]]) -> "MockChatModel":
         return MockChatModel(self.cfg, list(tools))
@@ -215,8 +224,97 @@ class MockChatModel:
         return best[1] if best else None
 
 
-def create_chat_model(cfg: LLMConfig) -> ChatModel:
-    if cfg.enabled:
-        return OpenAIChatModel(cfg)
-    logger.info("AGENTIC.LLM 未配置，使用离线 MockChatModel")
-    return MockChatModel(cfg)
+def classify_llm_error(exc: BaseException) -> str:
+    """分类 LLM 调用错误，便于日志与限流/超时退避策略。"""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    name = type(exc).__name__.lower()
+    if "ratelimit" in name or "429" in text or "rate limit" in text or "quota" in text:
+        return "rate_limit"
+    if "timeout" in name or "timed out" in text or "timeout" in text:
+        return "timeout"
+    if "connection" in name or "connect" in text or "503" in text or "502" in text:
+        return "connection"
+    if "500" in text or "internal" in text or "overloaded" in text:
+        return "server_error"
+    return "other"
+
+
+def is_retryable_error(exc: BaseException) -> bool:
+    """是否值得切换模型重试。调用失败（含限流/超时/连接/服务端错误）均尝试 backup。"""
+    return True
+
+
+class FallbackChatModel:
+    """主模型 + backup 模型循环重试包装器。
+
+    按 ``max_retries`` 轮遍历候选模型列表（第 1 个为主模型，其余为 backup），
+    检测到限流或任意调用失败时按指数退避后切换下一个模型，直到成功或耗尽尝试次数。
+    对外仍满足 ChatModel 协议（invoke / bind_tools / model_name）。
+    """
+
+    def __init__(
+        self,
+        candidates: list[ChatModel],
+        max_retries: int = 3,
+        backoff: float = 0.5,
+    ):
+        if not candidates:
+            raise ValueError("FallbackChatModel requires at least one candidate")
+        self.candidates = list(candidates)
+        self.max_retries = max(1, int(max_retries))
+        self.backoff = max(0.0, float(backoff))
+        self.last_errors: list[str] = []
+
+    @property
+    def model_name(self) -> str:
+        return str(getattr(self.candidates[0], "model_name", "unknown"))
+
+    def bind_tools(self, tools: Iterable[dict[str, Any]]) -> "FallbackChatModel":
+        return FallbackChatModel(
+            [c.bind_tools(tools) for c in self.candidates],
+            max_retries=self.max_retries,
+            backoff=self.backoff,
+        )
+
+    def invoke(self, messages: list[dict[str, Any]]) -> LLMResponse:
+        total = self.max_retries * len(self.candidates)
+        self.last_errors = []
+        last_exc: Exception | None = None
+        for attempt in range(1, total + 1):
+            idx = (attempt - 1) % len(self.candidates)
+            model = self.candidates[idx]
+            name = str(getattr(model, "model_name", type(model).__name__))
+            try:
+                resp = model.invoke(messages)
+                if attempt > 1:
+                    logger.info("LLM fallback succeeded on attempt %d with %s", attempt, name)
+                return resp
+            except Exception as exc:  # noqa: BLE001 - 统一切换 backup 模型
+                last_exc = exc
+                kind = classify_llm_error(exc)
+                msg = f"attempt={attempt} model={name} kind={kind} error={exc}"
+                self.last_errors.append(msg)
+                logger.warning("LLM call failed (%s); will try next backup", msg)
+                if attempt < total and is_retryable_error(exc):
+                    time.sleep(self.backoff * (2 ** min(attempt - 1, 4)))
+        raise RuntimeError(
+            f"All LLM candidates failed after {total} attempts: {self.last_errors[-1]}"
+        ) from last_exc
+
+
+def create_chat_model(
+    cfg: LLMConfig,
+    *,
+    max_retries: int | None = None,
+    backoff: float | None = None,
+) -> ChatModel:
+    candidates = cfg.candidates()
+    if not candidates:
+        logger.info("AGENTIC.LLM 未配置，使用离线 MockChatModel")
+        return MockChatModel(cfg)
+    models: list[ChatModel] = [OpenAIChatModel(c) for c in candidates]
+    retries = max_retries if max_retries is not None else cfg.fallback_retries
+    delay = backoff if backoff is not None else cfg.retry_backoff
+    if len(models) > 1 or retries > 1:
+        return FallbackChatModel(models, max_retries=retries, backoff=delay)
+    return models[0]

@@ -87,6 +87,22 @@ AGENTIC:
   max_steps: 8
   top_k_skills: 3
   top_k_memories: 5
+  # LLM 容错：主模型限流/失败时循环尝试 backup 模型
+  tool_parallel: true
+  tool_timeout: 30.0
+  tool_retry_max: 3
+  tool_retry_backoff: 0.5
+  # token 窗口与上下文压缩（可按模型覆盖）
+  token_window: 20000
+  model_token_windows:
+    your-model: 20000
+    backup-model: 16000
+  context_recent_turns: 6
+  context_preview_after_turns: 4
+  context_tool_preview_chars: 2000
+  context_summary_trigger_turns: 5
+  context_summary_enabled: true
+  context_check_after_llm: true
   rerank_enabled: true
   rerank_model: Xenova/ms-marco-MiniLM-L-6-v2
   rerank_weight: 0.05
@@ -97,9 +113,15 @@ AGENTIC:
     api_key: your-key
     model: your-model
     temperature: 0.2
+    fallback_retries: 3          # 主备模型循环尝试总次数
+    retry_backoff: 0.5           # 退避基数（指数退避 0.5, 1, 2, ... 秒）
+    fallbacks:                   # 备用模型列表，可各自覆盖 base_url/api_key/model
+      - model: backup-model
+        base_url: https://backup-endpoint/v1
+        api_key: backup-key
 ```
 
-未配置 `LLM` 时自动使用离线 `MockChatModel`，可无密钥跑通全链路与 demo。完整参数见 `src/agentic/config.py`。
+未配置 `LLM` 时自动使用离线 `MockChatModel`，可无密钥跑通全链路与 demo。完整参数及对应环境变量（`KAT_AGENTIC_*`）见 `src/agentic/config.py`。
 
 ### 3.2 命令行
 
@@ -201,7 +223,7 @@ with LocalStore(cfg.db_path) as store:
 
 ### 4.4 LangGraph 进阶：checkpointer 与流式
 
-`AgentRuntime` 底层是 LangGraph `StateGraph`，节点为 `call_model`（LLM 决策）、`call_tools`（`SequentialToolNode` 执行工具）、`wrap_up`（预算耗尽时汇总），由 `should_continue` / `after_tools` 条件边控制循环。
+`AgentRuntime` 底层是 LangGraph `StateGraph`，节点为 `call_model`（LLM 决策）、`call_tools`（默认 `ParallelToolNode` 并发保序执行工具，`tool_parallel=false` 时退化为 `SequentialToolNode`）、`wrap_up`（预算耗尽时汇总），由 `should_continue` / `after_tools` 条件边控制循环。
 
 ```python
 from langgraph.checkpoint.memory import InMemorySaver
@@ -222,6 +244,31 @@ print(sorted(graph.get_graph().nodes.keys()))   # ['__end__', '__start__', 'call
 
 `run()` 仍兼容原有全部参数（`history` / `memories` / `skills` / `tool_names` / `max_steps` / `base_prompt`），并新增 `checkpointer` 与 `thread_id` 两个可选参数；不传时行为与改造前完全一致。
 
+### 4.5 稳定性增强：Fallback / Token 窗口 / 并发 / 中断
+
+| 能力 | 实现 | 关键配置 |
+|---|---|---|
+| LLM 主备 fallback | `FallbackChatModel` 按 `fallback_retries` 轮循环尝试主模型与 `fallbacks`，识别 429/限流、超时、连接与 5xx，指数退避后切换 backup | `LLM.fallback_retries`、`LLM.retry_backoff`、`LLM.fallbacks` |
+| token 窗口检测 | 调用前 `ContextManager.fit()`；每轮 LLM 调用后再检测 `is_over_window()`，超出则 `fit(force_summary=True)` 启用历史摘要 | `token_window`、`model_token_windows`、`context_check_after_llm` |
+| 上下文压缩 | ① 较早轮次 tool 输出仅保留预览（默认 2000 字符）；② 超 `context_recent_turns` 的历史截断；③ 对早期 `context_summary_trigger_turns` 轮摘要，组装为 `system_prompt + skills + tools + 历史摘要 + 最近 N 轮` | `context_tool_preview_chars`、`context_preview_after_turns`、`context_recent_turns`、`context_summary_trigger_turns`、`context_summary_enabled` |
+| tool 超时与重试 | `ToolRegistry._invoke_with_timeout` 单次调用超时，触发 `call()` 的指数退避重试并写 `tool_audit` | `tool_timeout`、`tool_retry_max`、`tool_retry_backoff` |
+| 多工具并发保序 | `ParallelToolNode` 用线程池并发执行，按 LLM 初始 tool_calls 顺序收集 ToolMessage；`LocalStore`/`HybridStore` 共享 RLock 保证 SQLite 线程安全 | `tool_parallel` |
+| Ctrl+C 终止 | `InterruptController` 捕获 SIGINT 置位，每轮 LLM 调用后检查并优雅收尾（`RunResult.interrupted=True`），结束时恢复原 handler | 构造参数 `interrupt` |
+
+```python
+from src.agentic.harness import AgentRuntime, InterruptController, ContextManager
+
+# 自定义 token 窗口摘要器 / 注入备用模型 / 关闭 SIGINT 监听
+rt = AgentRuntime(
+    cfg, registry,
+    backup_llms=[backup_llm],
+    context_manager=ContextManager(cfg, summarizer=summary_llm),
+    interrupt=InterruptController(install_signal=False),
+)
+res = rt.run("长对话问题")
+print(res.interrupted, res.context_stats)  # {'summarized': ..., 'tokens': ..., 'budget': ...}
+```
+
 ---
 
 ## 5. 四大责任的实现要点
@@ -233,9 +280,9 @@ print(sorted(graph.get_graph().nodes.keys()))   # ['__end__', '__start__', 'call
 
 2. **Agent Harness 与 Runtime**（`harness/`）
    - 基于 **LangGraph `StateGraph`** 实现 ReAct 闭环：`START → call_model → (should_continue) → call_tools → (after_tools) → call_model / wrap_up → END`，默认最多 `max_steps=8` 轮；`HarnessState` 用 `add_messages` reducer 累积消息。
-   - `ToolRegistry` 经 `StructuredTool` 适配为 `SequentialToolNode`（继承 LangGraph `ToolNode`、改为顺序执行以兼容单线程本地 SQLite 连接），保留参数校验、指数退避重试与 `tool_audit`；本地 Tool 与 MCP Tool 统一契约。
-   - 动态 Top-K 筛选 Memory / Skills / Tools；支持注入 `checkpointer`（如 `InMemorySaver`/`SqliteSaver`）与 `thread_id` 做多轮状态持久化，并暴露 `build_graph()` 供 `stream()` / `get_state()` 直接调用。
-   - LLM 可插拔（异常降级）；`AgentRuntime.run()` 对外签名与 `RunResult` 保持不变。
+   - LLM 主备 fallback + 重试次数；调用前/每轮调用后 token 窗口检测、tool 输出预览、历史截断与早期轮次摘要。
+   - `ToolRegistry` 经 `StructuredTool` 适配为 `ParallelToolNode`（并发执行、按 LLM 输出顺序组装 ToolMessage），保留参数校验、超时与指数退避重试、`tool_audit`；本地 Tool 与 MCP Tool 统一契约。
+   - 动态 Top-K 筛选 Memory / Skills / Tools；每轮 LLM 调用后检测 Ctrl+C 终止信号；支持 `checkpointer` + `thread_id` 状态持久化与 `build_graph()` 原生调用。
 
 3. **记忆系统与上下文管理**（`memory/`）
    - 短期记忆 = `turns` 表最近 N 轮；长期记忆 = `memories` 表。

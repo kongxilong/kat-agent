@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,7 @@ from typing import Any, Iterable
 import numpy as np
 import sqlite_vec
 
+from ..thread_safe import LockedMethodsMixin
 from .chunker import Chunk, chunk_text
 from .embedder import DEFAULT_DIM, LocalEmbedder
 from .tokenizer import build_fts_query, tokenize_for_fts
@@ -90,7 +92,7 @@ class SearchResult:
     meta: dict[str, Any] = field(default_factory=dict)
 
 
-class HybridStore:
+class HybridStore(LockedMethodsMixin):
     def __init__(
         self,
         db_path: str | Path | None = None,
@@ -100,12 +102,14 @@ class HybridStore:
         chunk_size: int = 400,
         overlap: int = 60,
         dim: int = DEFAULT_DIM,
+        lock: threading.RLock | None = None,
     ):
         """db_path 与 conn 二选一；传入 conn 时由调用方负责关闭。"""
         self.dim = dim
         self.chunk_size = chunk_size
         self.overlap = overlap
         self._embedder = embedder
+        self._store_lock = lock
 
         if conn is not None:
             self.conn = conn
@@ -114,10 +118,12 @@ class HybridStore:
         else:
             self.db_path = Path(db_path or "data/retrieval.sqlite")
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            self.conn = sqlite3.connect(str(self.db_path))
+            self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
             self.conn.row_factory = sqlite3.Row
             self.conn.execute("PRAGMA journal_mode=WAL")
             self._owns_conn = True
+            if self._store_lock is None:
+                self._store_lock = threading.RLock()
 
         if self.conn.row_factory is None:
             self.conn.row_factory = sqlite3.Row

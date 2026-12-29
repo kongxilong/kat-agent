@@ -6,10 +6,18 @@
 真实 LLM 只需在 conf.yaml 填好 AGENTIC.LLM 或在环境变量提供
 KAT_AGENTIC_BASE_URL / KAT_AGENTIC_API_KEY / KAT_AGENTIC_MODEL；
 未配置时自动降级为离线 MockLLM，保证链路可脱离密钥跑通。
+
+LLM 容错与上下文窗口：
+  AGENTIC.LLM.max_retries / retry_backoff 控制主备模型循环重试；
+  AGENTIC.LLM.fallbacks 为备用模型列表（每项可带 base_url/api_key/model）；
+  AGENTIC.token_window 为默认 token 窗口，model_token_windows 可按模型覆盖；
+  AGENTIC.context_* 控制 tool 输出预览、历史截断与历史摘要；
+  AGENTIC.tool_parallel / tool_timeout 控制并发工具调用与超时。
 """
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,6 +58,16 @@ def _env_bool(name: str, default: bool) -> bool:
     return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_json(name: str, default: Any) -> Any:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 @dataclass
 class LLMConfig:
     # 可插拔 LLM：填好 base_url/api_key/model 即启用真实 ChatOpenAI；留空则离线 Mock
@@ -60,10 +78,36 @@ class LLMConfig:
     max_tokens: int = 2000
     timeout: float = 60.0
     max_retries: int = 2
+    # 主备模型 fallback：总尝试次数（主模型 + backup 循环）与退避基数
+    fallback_retries: int = 3
+    retry_backoff: float = 0.5
+    fallbacks: list[dict[str, Any]] = field(default_factory=list)
+    # 该模型的 token 窗口（0 表示回落到 AgenticConfig.token_window）
+    token_window: int = 0
 
     @property
     def enabled(self) -> bool:
         return bool(self.base_url and self.model)
+
+    def candidates(self) -> list["LLMConfig"]:
+        """返回主模型 + backup 模型的有序尝试列表。"""
+        out = [self]
+        for item in self.fallbacks or []:
+            if not isinstance(item, dict):
+                continue
+            out.append(
+                LLMConfig(
+                    base_url=str(item.get("base_url") or self.base_url),
+                    api_key=str(item.get("api_key") or self.api_key),
+                    model=str(item.get("model") or ""),
+                    temperature=float(item.get("temperature", self.temperature)),
+                    max_tokens=int(item.get("max_tokens", self.max_tokens)),
+                    timeout=float(item.get("timeout", self.timeout)),
+                    max_retries=int(item.get("max_retries", self.max_retries)),
+                    token_window=int(item.get("token_window", 0)),
+                )
+            )
+        return [c for c in out if c.enabled]
 
 
 @dataclass
@@ -80,6 +124,18 @@ class AgenticConfig:
     top_k_memories: int = 5
     tool_retry_max: int = 3
     tool_retry_backoff: float = 0.5
+    tool_timeout: float = 30.0
+    tool_parallel: bool = True
+
+    # Token 窗口与上下文压缩
+    token_window: int = 20000
+    model_token_windows: dict[str, int] = field(default_factory=dict)
+    context_recent_turns: int = 6
+    context_preview_after_turns: int = 4
+    context_tool_preview_chars: int = 2000
+    context_summary_trigger_turns: int = 5
+    context_summary_enabled: bool = True
+    context_check_after_llm: bool = True
 
     # 检索（离线拆分/向量化/存储/召回 + 在线精排）
     chunk_size: int = 400
@@ -102,6 +158,14 @@ class AgenticConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     raw: dict[str, Any] = field(default_factory=dict)
 
+    def token_window_for(self, model_name: str = "") -> int:
+        """按模型名解析 token 窗口：模型级配置 > LLM 级 > 全局默认。"""
+        if model_name and model_name in self.model_token_windows:
+            return int(self.model_token_windows[model_name])
+        if self.llm.token_window:
+            return int(self.llm.token_window)
+        return int(self.token_window)
+
     @classmethod
     def load(cls, conf_path: str | Path | None = None) -> "AgenticConfig":
         path = Path(conf_path) if conf_path else ROOT / "conf.yaml"
@@ -111,6 +175,9 @@ class AgenticConfig:
             section = {}
 
         llm_raw = section.get("LLM", {}) or {}
+        fallbacks = _env_json("KAT_AGENTIC_LLM_FALLBACKS", llm_raw.get("fallbacks", []))
+        if not isinstance(fallbacks, list):
+            fallbacks = []
         llm = LLMConfig(
             base_url=os.environ.get("KAT_AGENTIC_BASE_URL", llm_raw.get("base_url", "")),
             api_key=os.environ.get("KAT_AGENTIC_API_KEY", llm_raw.get("api_key", "")),
@@ -119,10 +186,24 @@ class AgenticConfig:
             max_tokens=_env_int("KAT_AGENTIC_MAX_TOKENS", llm_raw.get("max_tokens", 2000)),
             timeout=_env_float("KAT_AGENTIC_TIMEOUT", llm_raw.get("timeout", 60.0)),
             max_retries=_env_int("KAT_AGENTIC_MAX_RETRIES", llm_raw.get("max_retries", 2)),
+            fallback_retries=_env_int(
+                "KAT_AGENTIC_LLM_FALLBACK_RETRIES", llm_raw.get("fallback_retries", 3)
+            ),
+            retry_backoff=_env_float(
+                "KAT_AGENTIC_LLM_RETRY_BACKOFF", llm_raw.get("retry_backoff", 0.5)
+            ),
+            fallbacks=fallbacks,
+            token_window=_env_int("KAT_AGENTIC_LLM_TOKEN_WINDOW", llm_raw.get("token_window", 0)),
         )
 
         def g(key: str, default: Any) -> Any:
             return os.environ.get(f"KAT_AGENTIC_{key.upper()}", section.get(key, default))
+
+        model_windows = _env_json(
+            "KAT_AGENTIC_MODEL_TOKEN_WINDOWS", section.get("model_token_windows", {})
+        )
+        if not isinstance(model_windows, dict):
+            model_windows = {}
 
         return cls(
             db_path=str(g("db_path", "data/agentic.sqlite")),
@@ -134,6 +215,26 @@ class AgenticConfig:
             top_k_memories=_env_int("KAT_AGENTIC_TOP_K_MEMORIES", section.get("top_k_memories", 5)),
             tool_retry_max=_env_int("KAT_AGENTIC_TOOL_RETRY_MAX", section.get("tool_retry_max", 3)),
             tool_retry_backoff=_env_float("KAT_AGENTIC_TOOL_RETRY_BACKOFF", section.get("tool_retry_backoff", 0.5)),
+            tool_timeout=_env_float("KAT_AGENTIC_TOOL_TIMEOUT", section.get("tool_timeout", 30.0)),
+            tool_parallel=_env_bool("KAT_AGENTIC_TOOL_PARALLEL", section.get("tool_parallel", True)),
+            token_window=_env_int("KAT_AGENTIC_TOKEN_WINDOW", section.get("token_window", 20000)),
+            model_token_windows={str(k): int(v) for k, v in model_windows.items()},
+            context_recent_turns=_env_int("KAT_AGENTIC_CONTEXT_RECENT_TURNS", section.get("context_recent_turns", 6)),
+            context_preview_after_turns=_env_int(
+                "KAT_AGENTIC_CONTEXT_PREVIEW_AFTER_TURNS", section.get("context_preview_after_turns", 4)
+            ),
+            context_tool_preview_chars=_env_int(
+                "KAT_AGENTIC_CONTEXT_TOOL_PREVIEW_CHARS", section.get("context_tool_preview_chars", 2000)
+            ),
+            context_summary_trigger_turns=_env_int(
+                "KAT_AGENTIC_CONTEXT_SUMMARY_TRIGGER_TURNS", section.get("context_summary_trigger_turns", 5)
+            ),
+            context_summary_enabled=_env_bool(
+                "KAT_AGENTIC_CONTEXT_SUMMARY_ENABLED", section.get("context_summary_enabled", True)
+            ),
+            context_check_after_llm=_env_bool(
+                "KAT_AGENTIC_CONTEXT_CHECK_AFTER_LLM", section.get("context_check_after_llm", True)
+            ),
             chunk_size=_env_int("KAT_AGENTIC_CHUNK_SIZE", section.get("chunk_size", 400)),
             chunk_overlap=_env_int("KAT_AGENTIC_CHUNK_OVERLAP", section.get("chunk_overlap", 60)),
             rrf_k=_env_int("KAT_AGENTIC_RRF_K", section.get("rrf_k", 60)),

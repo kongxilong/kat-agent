@@ -5,19 +5,17 @@
 用 LangGraph StateGraph 表达标准 ReAct 循环：
 
     START -> call_model -> should_continue
-                             |-- 有 tool_calls 且未达预算 --> call_tools -> after_tools
+                             |-- 有 tool_calls 且未中断 --> call_tools -> after_tools
                              |                                  |-- 未达预算 --> call_model
                              |                                  +-- 达预算 --> wrap_up -> END
-                             +-- 无 tool_calls --> END
+                             +-- 无 tool_calls / 中断 --> END
 
-特点：
-- 完全通用，不绑定客服场景；由外部注入 skills / memories / tools 决定用途；
-- 不自动生成 tool，也不做周期性 tool 校验增强；
-- 动态筛选 Top-K Memory / Skills / Tools，控制 Prompt 体积；
-- ToolRegistry 通过 StructuredTool 适配为 LangGraph ToolNode，保留参数校验、
-  指数退避重试与 tool_audit；
-- 支持注入 checkpointer（如 InMemorySaver / SqliteSaver）实现多轮状态持久化；
-- 对外 API（AgentRuntime.run / RunResult / StepTrace / render_transcript）保持不变。
+本轮增强：
+- LLM 主备模型 fallback + 重试次数（限流/失败自动循环尝试 backup）；
+- 调用前/每轮调用后 token 窗口检测：tool 输出预览截断、历史轮次截断、早期 N 轮摘要；
+- 工具调用超时 + 指数退避重试；多工具并发执行并按 LLM 输出顺序组装 ToolMessage；
+- 每轮 LLM 调用后检测 Ctrl+C / 外部终止信号，优雅收尾；
+- 对外 API（AgentRuntime.run / RunResult / StepTrace / render_transcript）保持兼容。
 """
 
 from __future__ import annotations
@@ -26,6 +24,7 @@ import json
 import logging
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Iterable, Literal, TypedDict
 
@@ -39,12 +38,14 @@ from langchain_core.messages import (
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
 from langgraph.graph import END, START, StateGraph
-from langgraph.graph.message import add_messages
+from langgraph.graph.message import REMOVE_ALL_MESSAGES, RemoveMessage, add_messages
 from langgraph.prebuilt import ToolNode
 from langgraph.prebuilt.tool_node import get_config_list
 
 from ..config import AgenticConfig
-from ..llm import ChatModel, LLMResponse, ToolCall, create_chat_model
+from ..llm import ChatModel, FallbackChatModel, LLMResponse, create_chat_model
+from .context import ContextManager, ContextResult, count_messages_tokens
+from .interrupt import InterruptController
 from .skills import Skill, select_top_k
 from .tools import ToolRegistry, make_tool_result
 
@@ -58,6 +59,8 @@ class HarnessState(TypedDict):
     step: int
     traces: list[dict[str, Any]]
     answer: str
+    interrupted: bool
+    context_stats: dict[str, Any]
 
 
 @dataclass
@@ -78,17 +81,34 @@ class RunResult:
     used_memories: list[str] = field(default_factory=list)
     hits_cache: bool = False
     latency_ms: float = 0.0
+    interrupted: bool = False
+    context_stats: dict[str, Any] = field(default_factory=dict)
+
+
+class ParallelToolNode(ToolNode):
+    """并发执行 tool_calls，并严格按 LLM 初始输出顺序组装 ToolMessage。"""
+
+    def _func(
+        self,
+        input: Any,
+        config: RunnableConfig,
+        *,
+        store: Any = None,
+    ) -> Any:
+        tool_calls, input_type = self._parse_input(input, store)
+        config_list = get_config_list(config, len(tool_calls))
+        pairs = list(zip(tool_calls, config_list))
+        with ThreadPoolExecutor(max_workers=len(pairs)) as pool:
+            futures = [
+                pool.submit(self._run_one, call, input_type, cfg)
+                for call, cfg in pairs
+            ]
+            outputs = [f.result() for f in futures]  # 按提交顺序收集，保证保序
+        return self._combine_tool_outputs(outputs, input_type)
 
 
 class SequentialToolNode(ToolNode):
-    """顺序执行 tool_calls 的 LangGraph ToolNode。
-
-    官方 ToolNode 默认用线程池并行执行多个 tool call，而本地 SQLite 连接
-    （LocalStore / HybridStore）是单线程创建的，跨线程会触发
-    ``SQLite objects created in a thread can only be used in that same thread``。
-    此处仅把并行 map 改为顺序执行，其余（参数校验、错误回灌、ToolMessage 封装）
-    完全复用 ToolNode，保证与本地存储兼容。
-    """
+    """顺序执行 tool_calls 的 ToolNode（配置 tool_parallel=False 时使用）。"""
 
     def _func(
         self,
@@ -179,12 +199,31 @@ class AgentRuntime:
         llm: ChatModel | None = None,
         skills: list[Skill] | None = None,
         checkpointer: Any = None,
+        *,
+        backup_llms: list[ChatModel] | None = None,
+        context_manager: ContextManager | None = None,
+        interrupt: InterruptController | None = None,
     ):
         self.cfg = cfg or AgenticConfig.load()
         self.registry = registry or ToolRegistry(self.cfg)
-        self.llm = llm or create_chat_model(self.cfg.llm)
+        primary = llm or create_chat_model(self.cfg.llm)
+        if backup_llms:
+            self.llm = FallbackChatModel(
+                [primary] + list(backup_llms),
+                max_retries=self.cfg.llm.fallback_retries,
+                backoff=self.cfg.llm.retry_backoff,
+            )
+        else:
+            self.llm = primary
         self.skills = skills if skills is not None else []
         self.checkpointer = checkpointer
+        self.context = context_manager or ContextManager(self.cfg, summarizer=self.llm)
+        self._owns_interrupt = interrupt is None
+        self.interrupt = interrupt or InterruptController(install_signal=True)
+
+    @property
+    def model_name(self) -> str:
+        return str(getattr(self.llm, "model_name", "") or "")
 
     def build_prompt(
         self,
@@ -211,8 +250,8 @@ class AgentRuntime:
     def _to_langchain_tools(self, names: list[str]) -> list[StructuredTool]:
         """把 ToolRegistry 的 ToolSpec 适配为 LangChain StructuredTool。
 
-        实际执行仍走 ToolRegistry.call，从而完整保留参数校验、指数退避重试与
-        tool_audit；ToolNode 只负责调度与 ToolMessage 封装。
+        实际执行仍走 ToolRegistry.call，从而完整保留参数校验、超时、指数退避重试
+        与 tool_audit；ToolNode 只负责并发调度与 ToolMessage 封装。
         """
         tools: list[StructuredTool] = []
         for name in names:
@@ -251,7 +290,6 @@ class AgentRuntime:
         skill_pool = list(skills) if skills is not None else self.skills
         selected_skills = select_top_k(skill_pool, query, self.cfg.top_k_skills)
 
-        # 技能可声明其依赖工具，与显式指定工具合并去重
         declared_tools: list[str] = []
         for s in selected_skills:
             for t in s.tools:
@@ -282,6 +320,26 @@ class AgentRuntime:
         budget = max_steps or self.cfg.max_steps
         return messages, schemas, chosen_tools, selected_skills, top_memories, budget
 
+    def _context_update(
+        self,
+        ctx: ContextResult,
+        base: dict[str, Any],
+        *,
+        phase: str,
+    ) -> dict[str, Any]:
+        stats = dict(base)
+        stats.update(
+            {
+                "last_phase": phase,
+                "tokens": ctx.tokens,
+                "budget": ctx.budget,
+                "truncated_tools": stats.get("truncated_tools", 0) + ctx.truncated_tools,
+                "dropped_turns": stats.get("dropped_turns", 0) + ctx.dropped_turns,
+                "summarized": stats.get("summarized", False) or ctx.summarized,
+            }
+        )
+        return stats
+
     def build_graph(
         self,
         schemas: list[dict[str, Any]],
@@ -290,39 +348,71 @@ class AgentRuntime:
         *,
         checkpointer: Any = None,
     ) -> Any:
-        """编译并返回 LangGraph ReAct 状态图（可 invoke / stream / get_state）。
-
-        - schemas 决定绑定给 LLM 的工具声明；
-        - selected_tools 决定 ToolNode 可执行的工具集合；
-        - budget 为最大 ReAct 步数，由 should_continue / after_tools 条件边控制；
-        - checkpointer 默认取 self.checkpointer，可为 None。
-        """
+        """编译并返回 LangGraph ReAct 状态图（可 invoke / stream / get_state）。"""
         cp = checkpointer if checkpointer is not None else self.checkpointer
         lc_tools = self._to_langchain_tools(selected_tools)
         bound_llm = self.llm.bind_tools(schemas) if schemas else self.llm
-        tool_node = SequentialToolNode(lc_tools) if lc_tools else None
+        model_name = self.model_name
+        tool_node = (
+            (ParallelToolNode if self.cfg.tool_parallel else SequentialToolNode)(lc_tools)
+            if lc_tools
+            else None
+        )
 
         def call_model(state: HarnessState) -> dict[str, Any]:
             t0 = time.perf_counter()
-            dict_msgs = _to_chat_dicts(state["messages"])
-            response: LLMResponse = bound_llm.invoke(dict_msgs)
+            stats = dict(state.get("context_stats") or {})
+            # 1) 调用前 token 窗口检测与压缩
+            pre = self.context.fit(state["messages"], model_name=model_name)
+            stats = self._context_update(pre, stats, phase="pre")
+            base_msgs = list(pre.messages)
+            msg_updates: list[Any] = (
+                [RemoveMessage(id=REMOVE_ALL_MESSAGES)] + base_msgs if pre.changed else []
+            )
+
+            try:
+                response: LLMResponse = bound_llm.invoke(_to_chat_dicts(base_msgs))
+                interrupted = self.interrupt.is_set()
+            except InterruptedError:
+                interrupted = True
+                response = LLMResponse(content="")
             calls = [
                 {"id": c.id or f"call_{uuid.uuid4().hex[:8]}", "name": c.name, "args": c.arguments}
                 for c in response.tool_calls
             ]
+            ai_msg = AIMessage(content=response.content, tool_calls=calls)
+            after_msgs = base_msgs + [ai_msg]
             trace: dict[str, Any] = {
                 "step": state["step"] + 1,
                 "tool_calls": [{"name": c.name, "arguments": c.arguments} for c in response.tool_calls],
                 "tool_results": [],
                 "latency_ms": (time.perf_counter() - t0) * 1000,
             }
+
+            # 2) 每轮调用后检测 token 窗口，超出则启用历史摘要
+            if self.cfg.context_check_after_llm and self.context.is_over_window(
+                after_msgs, model_name=model_name
+            ):
+                post = self.context.fit(
+                    after_msgs, model_name=model_name, force_summary=True
+                )
+                stats = self._context_update(post, stats, phase="post")
+                msg_updates = [RemoveMessage(id=REMOVE_ALL_MESSAGES)] + list(post.messages)
+            else:
+                msg_updates.append(ai_msg)
+                stats["tokens"] = count_messages_tokens(after_msgs)
+
             return {
-                "messages": [AIMessage(content=response.content, tool_calls=calls)],
+                "messages": msg_updates,
                 "step": state["step"] + 1,
                 "traces": state["traces"] + [trace],
+                "interrupted": interrupted,
+                "context_stats": stats,
             }
 
         def should_continue(state: HarnessState) -> Literal["call_tools", "__end__"]:
+            if state.get("interrupted"):
+                return END
             last = state["messages"][-1]
             if isinstance(last, AIMessage) and last.tool_calls:
                 return "call_tools"
@@ -349,8 +439,20 @@ class AgentRuntime:
 
         def wrap_up(state: HarnessState) -> dict[str, Any]:
             """达到预算上限且仍有工具调用时，再让 LLM 汇总一次（不带工具）。"""
-            response = self.llm.invoke(_to_chat_dicts(state["messages"]))
-            return {"messages": [AIMessage(content=response.content)]}
+            pre = self.context.fit(state["messages"], model_name=model_name)
+            msg_updates: list[Any] = (
+                [RemoveMessage(id=REMOVE_ALL_MESSAGES)] + list(pre.messages) if pre.changed else []
+            )
+            response = self.llm.invoke(_to_chat_dicts(pre.messages))
+            interrupted = self.interrupt.is_set()
+            msg_updates.append(AIMessage(content=response.content))
+            return {
+                "messages": msg_updates,
+                "interrupted": interrupted,
+                "context_stats": self._context_update(
+                    pre, dict(state.get("context_stats") or {}), phase="wrap_up"
+                ),
+            }
 
         graph = StateGraph(HarnessState)
         graph.add_node("call_model", call_model)
@@ -382,9 +484,13 @@ class AgentRuntime:
         base_prompt: str = "",
         checkpointer: Any = None,
         thread_id: str | None = None,
+        interrupt: InterruptController | None = None,
     ) -> RunResult:
         """执行一次 LangGraph ReAct 闭环。"""
         t0 = time.perf_counter()
+        controller = interrupt or self.interrupt
+        if interrupt is not None:
+            controller.clear()
         messages, schemas, chosen_tools, selected_skills, top_memories, budget = self._prepare(
             query,
             history=history,
@@ -406,8 +512,14 @@ class AgentRuntime:
             "step": 0,
             "traces": [],
             "answer": "",
+            "interrupted": False,
+            "context_stats": {},
         }
-        final = graph.invoke(initial, config=config) if config else graph.invoke(initial)
+        try:
+            final = graph.invoke(initial, config=config) if config else graph.invoke(initial)
+        finally:
+            if self._owns_interrupt and interrupt is None:
+                controller.restore()
 
         final_messages = _to_chat_dicts(final["messages"])
         answer = ""
@@ -415,6 +527,8 @@ class AgentRuntime:
             if m["role"] == "assistant" and m.get("content"):
                 answer = m["content"]
                 break
+        if final.get("interrupted") and not answer:
+            answer = "（已因中断信号终止）"
         return RunResult(
             answer=answer,
             messages=final_messages,
@@ -423,6 +537,8 @@ class AgentRuntime:
             selected_tools=chosen_tools,
             used_memories=[str(m.get("memory_id", "")) for m in top_memories],
             latency_ms=(time.perf_counter() - t0) * 1000,
+            interrupted=bool(final.get("interrupted")),
+            context_stats=dict(final.get("context_stats") or {}),
         )
 
     def stats(self) -> dict[str, Any]:
@@ -430,9 +546,12 @@ class AgentRuntime:
             "skills": len(self.skills),
             "tools": list(self.registry._tools),
             "llm": type(self.llm).__name__,
+            "model": self.model_name,
             "max_steps": self.cfg.max_steps,
             "graph": "LangGraph StateGraph",
             "checkpointer": type(self.checkpointer).__name__ if self.checkpointer else None,
+            "token_window": self.cfg.token_window_for(self.model_name),
+            "tool_parallel": self.cfg.tool_parallel,
         }
 
 

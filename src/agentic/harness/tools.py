@@ -113,7 +113,7 @@ class ToolRegistry:
         last_err: Exception | None = None
         for attempt in range(1, max_retries + 1):
             try:
-                result = self._invoke(spec, args)
+                result = self._invoke_with_timeout(spec, args)
                 self._audit(spec.name, args, result, success=True, retries=attempt - 1,
                             latency_ms=(time.perf_counter() - t0) * 1000)
                 return result
@@ -142,6 +142,26 @@ class ToolRegistry:
                     raise ValueError(
                         f"Tool {spec.name} arg '{k}' expects {props[k].get('type')}, got {type(v).__name__}"
                     )
+
+    def _invoke_with_timeout(self, spec: ToolSpec, args: dict[str, Any]) -> Any:
+        """单次工具调用超时控制；超时会触发 call() 中的指数退避重试。"""
+        timeout = float(self.cfg.tool_timeout or 0)
+        if timeout <= 0:
+            return self._invoke(spec, args)
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+
+        pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            future = pool.submit(self._invoke, spec, args)
+            try:
+                return future.result(timeout=timeout)
+            except FuturesTimeoutError as exc:
+                future.cancel()
+                raise TimeoutError(
+                    f"Tool {spec.name} timed out after {timeout}s"
+                ) from exc
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def _invoke(self, spec: ToolSpec, args: dict[str, Any]) -> Any:
         if spec.mcp_endpoint:

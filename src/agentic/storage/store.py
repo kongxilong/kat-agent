@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,7 @@ import numpy as np
 import sqlite_vec
 
 from ..retrieval.store import HybridStore
+from ..thread_safe import LockedMethodsMixin, shared_lock
 from .schema import ddl
 
 
@@ -31,14 +33,15 @@ def query_hash(text: str) -> str:
     return hashlib.sha256(normalize_query(text).encode("utf-8")).hexdigest()
 
 
-class LocalStore:
-    """线程内使用的本地存储；支持 with 语句自动关闭。"""
+class LocalStore(LockedMethodsMixin):
+    """本地存储；支持 with 语句自动关闭，且允许并发工具跨线程安全访问。"""
 
     def __init__(self, db_path: str | Path, dim: int = 512):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.dim = dim
-        self.conn = sqlite3.connect(str(self.db_path))
+        self._store_lock = shared_lock()
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.enable_load_extension(True)
         sqlite_vec.load(self.conn)
@@ -46,8 +49,8 @@ class LocalStore:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(ddl(dim))
         self.conn.commit()
-        # 统一检索底座：共享同一连接，检索表由 ..retrieval.store.ddl 建好
-        self.hybrid = HybridStore(conn=self.conn, dim=dim)
+        # 统一检索底座：共享同一连接与线程锁，检索表由 ..retrieval.store.ddl 建好
+        self.hybrid = HybridStore(conn=self.conn, dim=dim, lock=self._store_lock)
 
     def close(self) -> None:
         self.conn.close()
