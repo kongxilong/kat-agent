@@ -55,3 +55,20 @@ TOOL_ANALYZE_MODEL:
   token_limit: 200000
   # max_retries: 3 # Maximum number of retries for summary LLM calls
   # timeout: 180
+# Kat Agentic RAG 配置（可选；不填使用内置默认值）
+AGENTIC:
+  db_path: data/agentic.sqlite
+  skills_dir: example/agentic/skills
+  # 运行日志：文本滚动日志 + JSONL 事件流（data/logs/agentic.log, agentic_events.jsonl）
+  log_enabled: true
+  log_dir: data/logs
+  log_level: INFO
+  log_json: false
+  log_console: false
+  log_preview_chars: 500
+  spinner: true   # 终端转圈动画（非 TTY 自动静默）
+  # 配置真实 OpenAI 兼容模型后，evaluate --quality ragas 会启用 RAGAS LLM 评判
+  # LLM:
+  #   base_url: https://api.deepseek.com
+  #   api_key: sk-xxx
+  #   model: deepseek-chat

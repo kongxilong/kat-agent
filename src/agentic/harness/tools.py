@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import inspect
 import json
 import logging
@@ -20,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..config import AgenticConfig
+from ..observability import emit
 from ..storage import LocalStore
 
 logger = logging.getLogger(__name__)
@@ -111,19 +113,55 @@ class ToolRegistry:
         backoff = self.cfg.tool_retry_backoff
         t0 = time.perf_counter()
         last_err: Exception | None = None
+        emit(
+            "tool_call_start",
+            message=f"执行工具 {name}…",
+            tool=name,
+            arguments=args,
+            max_retries=max_retries,
+        )
         for attempt in range(1, max_retries + 1):
             try:
                 result = self._invoke_with_timeout(spec, args)
+                latency_ms = (time.perf_counter() - t0) * 1000
                 self._audit(spec.name, args, result, success=True, retries=attempt - 1,
-                            latency_ms=(time.perf_counter() - t0) * 1000)
+                            latency_ms=latency_ms)
+                emit(
+                    "tool_call_end",
+                    message=f"工具 {name} 完成",
+                    tool=name,
+                    ok=True,
+                    attempt=attempt,
+                    retries=attempt - 1,
+                    latency_ms=round(latency_ms, 2),
+                    result=result,
+                )
                 return result
             except Exception as exc:  # noqa: BLE001 - 统一重试策略
                 last_err = exc
                 logger.warning("Tool %s attempt %d/%d failed: %s", name, attempt, max_retries, exc)
+                emit(
+                    "tool_call_retry" if attempt < max_retries else "tool_call_error",
+                    message=f"工具 {name} 第 {attempt}/{max_retries} 次失败",
+                    tool=name,
+                    attempt=attempt,
+                    max_retries=max_retries,
+                    error=str(exc),
+                )
                 if attempt < max_retries:
                     time.sleep(backoff * (2 ** (attempt - 1)))
+        latency_ms = (time.perf_counter() - t0) * 1000
         self._audit(spec.name, args, f"ERROR: {last_err}", success=False, retries=max_retries - 1,
-                    latency_ms=(time.perf_counter() - t0) * 1000)
+                    latency_ms=latency_ms)
+        emit(
+            "tool_call_error",
+            message=f"工具 {name} 调用失败",
+            tool=name,
+            ok=False,
+            retries=max_retries - 1,
+            latency_ms=round(latency_ms, 2),
+            error=str(last_err),
+        )
         raise last_err  # type: ignore[misc]
 
     @staticmethod
@@ -152,7 +190,8 @@ class ToolRegistry:
 
         pool = ThreadPoolExecutor(max_workers=1)
         try:
-            future = pool.submit(self._invoke, spec, args)
+            # 超时隔离线程不继承 ContextVar，显式复制以保留 run_id / EventReporter
+            future = pool.submit(contextvars.copy_context().run, self._invoke, spec, args)
             try:
                 return future.result(timeout=timeout)
             except FuturesTimeoutError as exc:

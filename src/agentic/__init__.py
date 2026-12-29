@@ -8,6 +8,7 @@ from .knowledge import (
     CRAGReflector, HybridRetriever, KnowledgeIngestor, register_knowledge_tools,
 )
 from .memory import MemoryManager
+from .observability import AgentEvent, EventLogger, EventReporter, configure_logging
 from .pipeline import AgenticPipeline, PipelineResponse
 from .retrieval import (
     CrossEncoderReranker, HeuristicReranker, HybridStore, LocalEmbedder,
@@ -24,4 +25,5 @@ __all__ = [
     "LocalStore", "TABLE_DOCS",
     "HybridStore", "LocalEmbedder", "chunk_text", "tokenize_for_fts",
     "CrossEncoderReranker", "HeuristicReranker", "create_reranker",
+    "AgentEvent", "EventLogger", "EventReporter", "configure_logging",
 ]

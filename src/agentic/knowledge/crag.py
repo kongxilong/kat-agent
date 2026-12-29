@@ -15,6 +15,7 @@ from typing import Any
 
 from ..config import AgenticConfig
 from ..llm import ChatModel, create_chat_model
+from ..observability import emit
 from .online import HybridRetriever, RetrievedHit
 
 logger = logging.getLogger(__name__)
@@ -147,6 +148,15 @@ class CRAGReflector:
                 answer = context
         else:
             answer = "知识库中未检索到与问题相关的资料。"
+        emit(
+            "crag_reflect",
+            message="CRAG 证据自反思完成",
+            query=query,
+            confidence=label,
+            rewritten_query=rewritten,
+            retrieval_rounds=rounds,
+            hits=len(hits),
+        )
         return CRAGResult(
             query=query, confidence=label, hits=hits, rewritten_query=rewritten,
             answer=answer, retrieval_rounds=rounds,

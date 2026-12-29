@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Protocol
 
 from .config import LLMConfig
+from .observability import emit
 
 logger = logging.getLogger(__name__)
 
@@ -288,6 +289,13 @@ class FallbackChatModel:
                 resp = model.invoke(messages)
                 if attempt > 1:
                     logger.info("LLM fallback succeeded on attempt %d with %s", attempt, name)
+                    emit(
+                        "llm_fallback",
+                        message=f"备用模型 {name} 调用成功",
+                        model=name,
+                        attempt=attempt,
+                        ok=True,
+                    )
                 return resp
             except Exception as exc:  # noqa: BLE001 - 统一切换 backup 模型
                 last_exc = exc
@@ -295,6 +303,15 @@ class FallbackChatModel:
                 msg = f"attempt={attempt} model={name} kind={kind} error={exc}"
                 self.last_errors.append(msg)
                 logger.warning("LLM call failed (%s); will try next backup", msg)
+                emit(
+                    "llm_fallback",
+                    message=f"模型 {name} 失败，切换备用模型…",
+                    model=name,
+                    attempt=attempt,
+                    ok=False,
+                    kind=kind,
+                    error=str(exc),
+                )
                 if attempt < total and is_retryable_error(exc):
                     time.sleep(self.backoff * (2 ** min(attempt - 1, 4)))
         raise RuntimeError(

@@ -11,6 +11,7 @@ from .runtime import (
     render_transcript,
 )
 from .skills import Skill, load_skills, select_top_k
+from .spinner import DEFAULT_EVENT_MESSAGES, Spinner
 from .tools import ToolRegistry, ToolSpec, make_tool_result
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "InterruptController",
     "Skill", "load_skills", "select_top_k",
     "ToolRegistry", "ToolSpec", "make_tool_result",
+    "Spinner", "DEFAULT_EVENT_MESSAGES",
 ]

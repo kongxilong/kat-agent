@@ -21,6 +21,7 @@ import numpy as np
 
 from ..config import AgenticConfig
 from ..llm import ChatModel, LLMResponse, create_chat_model
+from ..observability import emit
 from ..storage import LocalStore, now_iso
 from ..retrieval.chunker import chunk_text
 from ..retrieval.embedder import LocalEmbedder
@@ -174,9 +175,21 @@ class KnowledgeIngestor:
                 job_id, added=report.added, updated=report.updated,
                 deleted=report.deleted, status="done",
             )
+            emit(
+                "ingest",
+                message="知识切片入库完成",
+                job_id=job_id,
+                mode=mode,
+                added=report.added,
+                updated=report.updated,
+                deleted=report.deleted,
+                skipped=report.skipped,
+                chunks=report.chunks,
+            )
         except Exception as exc:  # noqa: BLE001
             report.error = str(exc)
             self.store.finish_job(job_id, error=report.error, status="failed")
+            emit("ingest_error", message="知识入库失败", job_id=job_id, error=report.error)
             raise
         return report
 

@@ -28,6 +28,15 @@ from .knowledge import (
 )
 from .llm import ChatModel, create_chat_model
 from .memory import MemoryManager
+from .observability import (
+    EventReporter,
+    emit,
+    get_reporter,
+    make_reporter,
+    preview,
+    reset_reporter,
+    set_reporter,
+)
 from .router import IntentRouter, QueryRewriter, RouteDecision, SemanticCache
 from .storage import LocalStore
 
@@ -45,6 +54,7 @@ class PipelineResponse:
     transcripts: str = ""
     latency_ms: float = 0.0
     meta: dict[str, Any] = field(default_factory=dict)
+    run_id: str = ""
 
 
 class AgenticPipeline:
@@ -112,58 +122,107 @@ class AgenticPipeline:
         dept: str | None = None,
         use_cache: bool = True,
         remember: bool = True,
+        reporter: EventReporter | None = None,
+        progress: Any = None,
+        run_id: str = "",
     ) -> PipelineResponse:
         t0 = time.perf_counter()
-        history = self.memory.short_term(conversation_id)
-        decision: RouteDecision = self.router.route(query, history, use_cache=use_cache)
-
-        # 闲聊 / 转人工：轻量应答，不调用复杂 Agent
-        if decision.intent == "chitchat":
-            answer = "您好，我是 Kat 智能客服，有什么可以帮您？"
-        elif decision.intent == "handoff":
-            ticket = self.registry.call("create_ticket", {"question": query, "user_id": user_id})
-            answer = f"已为您转接人工客服，工单号：{ticket.get('ticket_id')}，请稍候。"
-        elif decision.cache_hit is not None:
-            answer = decision.cache_hit.answer
-        else:
-            ctx = self.memory.build_context(conversation_id, user_id=user_id, current_query=query)
-            run = self.runtime.run(
-                decision.rewritten_query,
-                history=ctx["history"],
-                memories=ctx["memories"],
-                base_prompt=(
-                    "你是企业内部知识答疑与智能客服助手。优先依据知识库与已注册工具作答，"
-                    "回答简洁、有依据；无法确认时说明并可建议转人工。"
-                    + (f"\n[历史摘要] {ctx['summary']}" if ctx["summary"] else "")
-                ),
+        rep = reporter or get_reporter() or (
+            make_reporter(progress=progress, run_id=run_id)
+            if progress is not None
+            else make_reporter(run_id=run_id)
+        )
+        token = set_reporter(rep)
+        try:
+            rep.emit(
+                "query_received",
+                message="正在理解问题…",
+                query=query,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                dept=dept or "",
+                use_cache=use_cache,
             )
-            answer = run.answer
-            if use_cache and answer and not answer.startswith('{"error"'):
-                self.cache.put(decision.rewritten_query, answer)
-            if remember and answer:
-                self.memory.remember(
-                    f"用户咨询：{query[:80]}", user_id=user_id,
-                    conversation_id=conversation_id, kind="episode", importance=0.3,
+            history = self.memory.short_term(conversation_id)
+            decision: RouteDecision = self.router.route(query, history, use_cache=use_cache)
+            rep.emit(
+                "route_decision",
+                message="意图路由完成",
+                intent=decision.intent,
+                reason=decision.reason,
+                rewritten_query=decision.rewritten_query,
+                cache_hit=bool(decision.cache_hit),
+            )
+
+            # 闲聊 / 转人工：轻量应答，不调用复杂 Agent
+            if decision.intent == "chitchat":
+                answer = "您好，我是 Kat 智能客服，有什么可以帮您？"
+            elif decision.intent == "handoff":
+                ticket = self.registry.call("create_ticket", {"question": query, "user_id": user_id})
+                answer = f"已为您转接人工客服，工单号：{ticket.get('ticket_id')}，请稍候。"
+            elif decision.cache_hit is not None:
+                answer = decision.cache_hit.answer
+                rep.emit("cache_hit", message="命中语义缓存", level=decision.cache_hit.level,
+                         answer=preview(answer))
+            else:
+                ctx = self.memory.build_context(conversation_id, user_id=user_id, current_query=query)
+                rep.emit(
+                    "memory_context",
+                    message="加载分层记忆与上下文",
+                    history_turns=len(ctx["history"]),
+                    memories=len(ctx["memories"]),
+                    summary=preview(ctx["summary"]),
                 )
-            self.store.add_turn(
-                conversation_id, "assistant", answer,
-                intent=decision.intent, rewritten_query=decision.rewritten_query,
-                meta={"skills": run.selected_skills, "tools": run.selected_tools},
-            )
+                run = self.runtime.run(
+                    decision.rewritten_query,
+                    history=ctx["history"],
+                    memories=ctx["memories"],
+                    reporter=rep,
+                    base_prompt=(
+                        "你是企业内部知识答疑与智能客服助手。优先依据知识库与已注册工具作答，"
+                        "回答简洁、有依据；无法确认时说明并可建议转人工。"
+                        + (f"\n[历史摘要] {ctx['summary']}" if ctx["summary"] else "")
+                    ),
+                )
+                answer = run.answer
+                if use_cache and answer and not answer.startswith('{"error"'):
+                    self.cache.put(decision.rewritten_query, answer)
+                if remember and answer:
+                    self.memory.remember(
+                        f"用户咨询：{query[:80]}", user_id=user_id,
+                        conversation_id=conversation_id, kind="episode", importance=0.3,
+                    )
+                self.store.add_turn(
+                    conversation_id, "assistant", answer,
+                    intent=decision.intent, rewritten_query=decision.rewritten_query,
+                    meta={"skills": run.selected_skills, "tools": run.selected_tools},
+                )
 
-        cache_hit = decision.cache_hit.level if decision.cache_hit else ""
-        self.store.add_turn(
-            conversation_id, "user", query, intent=decision.intent,
-            rewritten_query=decision.rewritten_query, cache_hit=cache_hit,
-            latency_ms=(time.perf_counter() - t0) * 1000,
-        )
-        return PipelineResponse(
-            query=query,
-            answer=answer,
-            intent=decision.intent,
-            route_reason=decision.reason,
-            rewritten_query=decision.rewritten_query,
-            cache_hit=cache_hit,
-            latency_ms=(time.perf_counter() - t0) * 1000,
-            meta={"dept": dept, "user_id": user_id, "conversation_id": conversation_id},
-        )
+            cache_hit = decision.cache_hit.level if decision.cache_hit else ""
+            self.store.add_turn(
+                conversation_id, "user", query, intent=decision.intent,
+                rewritten_query=decision.rewritten_query, cache_hit=cache_hit,
+                latency_ms=(time.perf_counter() - t0) * 1000,
+            )
+            latency_ms = (time.perf_counter() - t0) * 1000
+            rep.emit(
+                "answer_final",
+                message="问答完成",
+                intent=decision.intent,
+                answer=preview(answer),
+                cache_hit=cache_hit,
+                latency_ms=round(latency_ms, 2),
+            )
+            return PipelineResponse(
+                query=query,
+                answer=answer,
+                intent=decision.intent,
+                route_reason=decision.reason,
+                rewritten_query=decision.rewritten_query,
+                cache_hit=cache_hit,
+                latency_ms=latency_ms,
+                meta={"dept": dept, "user_id": user_id, "conversation_id": conversation_id},
+                run_id=rep.run_id,
+            )
+        finally:
+            reset_reporter(token)

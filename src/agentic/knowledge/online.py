@@ -11,10 +11,12 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from typing import Any
 
 from ..config import AgenticConfig
+from ..observability import emit
 from ..retrieval import LocalEmbedder, Reranker, create_reranker
 from ..retrieval.store import HybridStore, SearchResult
 from ..storage import LocalStore
@@ -111,6 +113,7 @@ class HybridRetriever:
         mode: str = "hybrid",
     ) -> list[RetrievedHit]:
         """统一检索入口；mode = hybrid | fts | vector。"""
+        t0 = time.perf_counter()
         candidate_k = max(self.cfg.recall_top_k, top_k * 3)
         allowed = self._allowed_doc_ids(dept)
 
@@ -127,7 +130,22 @@ class HybridRetriever:
         if small_to_big and self.cfg.small_to_big_expand > 0:
             hits = self._expand_small_to_big(hits, top_k, allowed)
 
-        return hits[:top_k]
+        final_hits = hits[:top_k]
+        emit(
+            "retrieval",
+            message="知识检索完成",
+            query=query,
+            mode=mode,
+            dept=dept or "",
+            candidates=len(candidates),
+            hits=len(final_hits),
+            doc_ids=list(dict.fromkeys(h.doc_id for h in final_hits)),
+            contexts=[h.text[:1000] for h in final_hits[:10]],
+            top_scores=[round(h.score, 4) for h in final_hits[:5]],
+            reranker=type(self.reranker).__name__,
+            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+        )
+        return final_hits
 
     @staticmethod
     def _deduplicate(hits: list[RetrievedHit], limit: int) -> list[RetrievedHit]:

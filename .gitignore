@@ -49,3 +49,5 @@ legacy/
 *.log
 *.db*
 *.sqlite*
+data/logs/
+agentic_events.jsonl

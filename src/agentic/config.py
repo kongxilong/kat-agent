@@ -12,7 +12,8 @@ LLM 容错与上下文窗口：
   AGENTIC.LLM.fallbacks 为备用模型列表（每项可带 base_url/api_key/model）；
   AGENTIC.token_window 为默认 token 窗口，model_token_windows 可按模型覆盖；
   AGENTIC.context_* 控制 tool 输出预览、历史截断与历史摘要；
-  AGENTIC.tool_parallel / tool_timeout 控制并发工具调用与超时。
+  AGENTIC.tool_parallel / tool_timeout 控制并发工具调用与超时；
+  AGENTIC.log_* 控制运行日志（文本 + JSONL 事件流），spinner 控制终端动画。
 """
 
 from __future__ import annotations
@@ -155,6 +156,15 @@ class AgenticConfig:
     memory_retention_days: int = 90
     context_token_budget: int = 6000
 
+    # 运行日志与终端 Spinner
+    log_enabled: bool = True
+    log_dir: str = "data/logs"
+    log_level: str = "INFO"
+    log_json: bool = False
+    log_console: bool = False
+    log_preview_chars: int = 500
+    spinner: bool = True
+
     llm: LLMConfig = field(default_factory=LLMConfig)
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -250,6 +260,13 @@ class AgenticConfig:
             cache_ttl_seconds=_env_int("KAT_AGENTIC_CACHE_TTL", section.get("cache_ttl_seconds", 1800)),
             memory_retention_days=_env_int("KAT_AGENTIC_MEMORY_RETENTION_DAYS", section.get("memory_retention_days", 90)),
             context_token_budget=_env_int("KAT_AGENTIC_CONTEXT_TOKEN_BUDGET", section.get("context_token_budget", 6000)),
+            log_enabled=_env_bool("KAT_AGENTIC_LOG_ENABLED", section.get("log_enabled", True)),
+            log_dir=str(g("log_dir", "data/logs")),
+            log_level=str(g("log_level", "INFO")),
+            log_json=_env_bool("KAT_AGENTIC_LOG_JSON", section.get("log_json", False)),
+            log_console=_env_bool("KAT_AGENTIC_LOG_CONSOLE", section.get("log_console", False)),
+            log_preview_chars=_env_int("KAT_AGENTIC_LOG_PREVIEW_CHARS", section.get("log_preview_chars", 500)),
+            spinner=_env_bool("KAT_AGENTIC_SPINNER", section.get("spinner", True)),
             llm=llm,
             raw=section,
         )

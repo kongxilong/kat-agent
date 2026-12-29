@@ -26,6 +26,7 @@ from langchain_core.messages import (
 
 from ..config import AgenticConfig
 from ..llm import ChatModel, create_chat_model
+from ..observability import emit
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +174,7 @@ class ContextManager:
                 return content[:2000]
         except Exception as exc:  # noqa: BLE001 - 摘要失败不应阻断主链路
             logger.warning("history summarization failed: %s", exc)
+            emit("llm_error", message="历史摘要失败", phase="summarize", error=str(exc))
         return raw[:1500]
 
     def fit(
@@ -181,6 +183,7 @@ class ContextManager:
         model_name: str = "",
         *,
         force_summary: bool = False,
+        phase: str = "",
     ) -> ContextResult:
         """压缩消息至 token 窗口内；返回压缩结果与是否发生变化。
 
@@ -259,6 +262,22 @@ class ContextManager:
             assembled = assemble()
 
         final_tokens = count_messages_tokens(assembled)
+        changed = assembled != messages or final_tokens != original_tokens
+        if changed or force_summary or summarized:
+            emit(
+                "context_compress",
+                message="上下文窗口压缩（工具预览/历史截断/摘要）",
+                phase=phase,
+                model=model_name,
+                original_tokens=original_tokens,
+                final_tokens=final_tokens,
+                budget=b.max_tokens,
+                truncated_tools=truncated_tools,
+                dropped_turns=dropped_turns,
+                summarized=summarized,
+                summary=summary[:300] if summary else "",
+                force_summary=force_summary,
+            )
         return ContextResult(
             messages=assembled,
             tokens=final_tokens,
@@ -267,5 +286,5 @@ class ContextManager:
             dropped_turns=dropped_turns,
             summarized=summarized,
             summary=summary,
-            changed=(assembled != messages or final_tokens != original_tokens),
+            changed=changed,
         )

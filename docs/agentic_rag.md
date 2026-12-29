@@ -157,6 +157,17 @@ AGENTIC:
 
 # 独立检索引擎入口（拆分/入库/检索/BEIR，详见 docs/retrieval.md）
 .venv/bin/python -m src.agentic.retrieval.cli add example/retrieval/sample.md --db data/my_kb.sqlite
+
+# RAG 评测：MRR/Recall@K 过程指标 + RAGAS 结果指标（详见 docs/evaluation.md）
+.venv/bin/python -m src.agentic.cli evaluate example/evaluation/samples.jsonl --mode pipeline --quality auto
+.venv/bin/python -m src.agentic.cli evaluate example/evaluation/samples.jsonl --mode retrieval --quality none
+
+# 查看 Agent 结构化运行日志（query / LLM / tool calling / 窗口截断等关键位置）
+.venv/bin/python -m src.agentic.cli logs --limit 30
+.venv/bin/python -m src.agentic.cli logs --name context_compress --json
+
+# 全局运行控制：关闭 spinner / 调整日志级别与目录
+.venv/bin/python -m src.agentic.cli --no-spinner --log-level DEBUG --log-dir data/logs chat "年假怎么申请？"
 ```
 
 ### 3.3 Python API
@@ -267,6 +278,23 @@ rt = AgentRuntime(
 )
 res = rt.run("长对话问题")
 print(res.interrupted, res.context_stats)  # {'summarized': ..., 'tokens': ..., 'budget': ...}
+```
+
+### 4.6 终端 Spinner、运行日志与评测
+
+- **Spinner**（`harness/spinner.py`）：对齐原 CLI 的 `_Spinner`（`| / - \` 动画、TTY 检测、终端宽度截断、清行），改为线程驱动以适配同步 CLI，支持 `with Spinner(...) / async with` 与 `update(message)`；`spinner.on_event` 可直接订阅运行事件，在 `chat / repl / ingest / demo / search / maintain / benchmark / evaluate` 中按阶段动态更新文案。配置 `AGENTIC.spinner` 或 `KAT_AGENTIC_SPINNER=0` / `--no-spinner` 关闭。
+- **运行日志**（`observability.py`）：一次运行内通过 ContextVar 传递 `EventReporter`，在 query 接收、意图路由、语义缓存、记忆加载、LLM 执行/失败/fallback、工具批次与单次调用（含重试/超时）、token 窗口压缩（工具预览/轮次截断/历史摘要）、检索、CRAG 自反思、中断与最终结果等关键位置统一发射事件。写入 `data/logs/agentic.log`（可读滚动日志）与 `data/logs/agentic_events.jsonl`（结构化 JSONL，每行一带 `run_id/step/ts/data`）；`log_*` 配置项与 `--log-level / --log-dir / --log-json / --log-console / --no-log` 控制输出，`logs` 子命令可检索查看。
+- **RAGAS 与过程评测**（`evaluation/`，详见 `docs/evaluation.md`）：`evaluate` 子命令支持 `MRR@K / Recall@K / nDCG@K / Precision@K / Hit@K / MAP@K` 过程指标与 RAGAS 结果指标；未配置真实 LLM 时自动降级为离线启发式近似并明确标注。
+
+```python
+from src.agentic.harness import Spinner
+from src.agentic.observability import EventReporter, configure_logging
+
+configure_logging(cfg)
+with Spinner(enabled=cfg.spinner) as sp:
+    rep = EventReporter(progress=sp.on_event)
+    resp = pipe.handle("年假怎么申请？", reporter=rep)
+    print([e.name for e in rep.events])
 ```
 
 ---
