@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 from .context import ContextBudget, ContextManager, ContextResult, count_messages_tokens, estimate_tokens
 from .interrupt import InterruptController
+from .permissions import (
+    ApprovalResult, PermissionConfig, PermissionManager, PermissionMode,
+)
 from .runtime import (
     AgentRuntime,
     ParallelToolNode,
@@ -18,7 +21,8 @@ __all__ = [
     "AgentRuntime", "RunResult", "StepTrace", "render_transcript",
     "ParallelToolNode", "SequentialToolNode",
     "ContextBudget", "ContextManager", "ContextResult", "count_messages_tokens", "estimate_tokens",
-    "InterruptController",
+    "InterruptController", "ApprovalResult", "PermissionConfig",
+    "PermissionManager", "PermissionMode",
     "Skill", "load_skills", "select_top_k",
     "ToolRegistry", "ToolSpec", "make_tool_result",
     "Spinner", "DEFAULT_EVENT_MESSAGES",

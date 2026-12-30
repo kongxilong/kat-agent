@@ -28,6 +28,7 @@ from .knowledge import (
 )
 from .llm import ChatModel, create_chat_model
 from .memory import MemoryManager
+from .permissions import ApprovalHandler, PermissionManager
 from .observability import (
     EventReporter,
     configure_logging,
@@ -94,7 +95,14 @@ class AgenticPipeline:
         )
         if extra_tools:
             self._register_default_tools()
-        self.runtime = AgentRuntime(self.cfg, self.registry, self.llm, self.skills)
+        self.permissions = PermissionManager(self.cfg.permissions)
+        self.runtime = AgentRuntime(
+            self.cfg, self.registry, self.llm, self.skills, permissions=self.permissions
+        )
+
+    def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
+        """供 CLI/服务注入交互式审批回调，与 runtime 共享同一个权限闸门。"""
+        self.permissions.set_approval_handler(handler)
 
     def _register_default_tools(self) -> None:
         """演示用业务工具：订单查询与转工单，展示「注册 tools 即扩展能力」。"""
@@ -195,8 +203,14 @@ class AgenticPipeline:
             if decision.intent == "chitchat":
                 answer = "您好，我是 Kat 智能客服，有什么可以帮您？"
             elif decision.intent == "handoff":
-                ticket = self.registry.call("create_ticket", {"question": query, "user_id": user_id})
-                answer = f"已为您转接人工客服，工单号：{ticket.get('ticket_id')}，请稍候。"
+                allowed, reason = self.permissions.check(
+                    "create_ticket", {"question": query, "user_id": user_id}
+                )
+                if allowed:
+                    ticket = self.registry.call("create_ticket", {"question": query, "user_id": user_id})
+                    answer = f"已为您转接人工客服，工单号：{ticket.get('ticket_id')}，请稍候。"
+                else:
+                    answer = f"当前权限不允许转接人工客服：{reason}"
             elif decision.cache_hit is not None:
                 answer = decision.cache_hit.answer
                 rep.emit("cache_hit", message="命中语义缓存", level=decision.cache_hit.level,

@@ -29,6 +29,8 @@ DEFAULT_EVENT_MESSAGES: dict[str, str] = {
     "llm_start": "LLM 推理中…",
     "llm_fallback": "模型切换重试中…",
     "tool_call_start": "执行工具中…",
+    "permission_request": "等待工具权限审批…",
+    "permission_approval": "审批完成，继续执行…",
     "context_compress": "上下文窗口压缩中…",
     "retrieval": "检索知识库中…",
     "crag_reflect": "检索结果自反思中…",

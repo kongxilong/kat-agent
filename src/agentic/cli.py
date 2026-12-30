@@ -32,6 +32,7 @@ from .observability import (
     new_request_id,
     new_session_id,
 )
+from .permissions import ApprovalResult
 from .pipeline import AgenticPipeline
 from .storage import LocalStore, TABLE_DOCS
 
@@ -61,6 +62,8 @@ def _add_db_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--db", default=argparse.SUPPRESS, help="SQLite 数据库路径（覆盖配置）")
     parser.add_argument("--log-level", default=argparse.SUPPRESS, help="运行日志级别")
     parser.add_argument("--log-dir", default=argparse.SUPPRESS, help="运行日志目录")
+    parser.add_argument("--permission-mode", default=argparse.SUPPRESS,
+                        help="权限模式（default/auto/plan/ask/deny）")
     for flag in ("--log-json", "--log-console", "--no-log", "--no-spinner"):
         parser.add_argument(flag, action="store_true", default=argparse.SUPPRESS)
 
@@ -82,6 +85,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log-console", action="store_true", help="同时在控制台输出运行日志")
     p.add_argument("--no-log", action="store_true", help="关闭运行日志落盘")
     p.add_argument("--no-spinner", action="store_true", help="关闭终端转圈动画")
+    p.add_argument("--permission-mode", default=None,
+                   help="工具权限模式（default/auto/plan/ask/deny，可在终端用 /permissions 切换）")
     # 不带子命令时直接进入交互式多轮会话（类似 cli/cli.py）
     sub = p.add_subparsers(dest="command", required=False)
 
@@ -186,6 +191,11 @@ def _cfg(args: argparse.Namespace) -> AgenticConfig:
         cfg.log_enabled = False
     if getattr(args, "no_spinner", False):
         cfg.spinner = False
+    if getattr(args, "permission_mode", None):
+        try:
+            cfg.permissions.set_mode(args.permission_mode)
+        except ValueError as exc:
+            print(_color(f"[权限模式] {exc}", _Ansi.YELLOW))
     configure_logging(
         cfg,
         enabled=cfg.log_enabled,
@@ -453,6 +463,7 @@ _INTERACTIVE_HELP = """\
          /session [id]      查看或切换会话（新会话续接指定 conversation）
          /new               开启全新会话
          /config            查看当前配置与会话标识
+         /permissions       查看/切换权限模式与 allow/ask/deny 工具组
   查询   /chat <问题>       等价于直接输入问题
          /search <问题>     直接检索知识库 [--mode --top-k --dept --no-rerank --json]
          /logs [选项]       查看运行日志 [--limit --name --session-id --request-id --json]
@@ -472,6 +483,114 @@ def _print_interactive_help(out: Callable[[Any], None] = print) -> None:
     out(_color(_INTERACTIVE_HELP.rstrip(), _Ansi.DIM))
 
 
+class _ApprovalBridge:
+    """把 harness 的审批回调桥接到 CLI 终端输入。
+
+    审批期间暂停 Spinner、打印工具名与参数、读取用户 y/a/n 选择；
+    返回后 harness 在当前 LangGraph 闭环内继续，不重跑已执行的步骤。
+    """
+
+    def __init__(
+        self,
+        read: Callable[[str], str],
+        say: Callable[[Any], None],
+        spinner_box: dict[str, Any],
+    ):
+        self.read = read
+        self.say = say
+        self.spinner_box = spinner_box
+
+    def __call__(self, tool_name: str, arguments: dict[str, Any], mode: str) -> ApprovalResult:
+        sp = self.spinner_box.get("current")
+        if sp is not None:
+            sp.stop()
+        try:
+            args_text = json.dumps(arguments or {}, ensure_ascii=False, default=str)
+            self.say(_color(f"\n[工具审批] 工具 {tool_name} 需要确认（mode={mode}）", _Ansi.YELLOW))
+            self.say(_color(f"  参数: {args_text[:600]}", _Ansi.DIM))
+            try:
+                raw = self.read(
+                    _color("  允许本次 [y] / 本会话始终允许 [a] / 拒绝 [n]: ", _Ansi.CYAN)
+                ).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                self.say(_color("  审批中断，已拒绝执行。", _Ansi.RED))
+                return ApprovalResult("deny", "输入中断")
+            if raw in ("y", "yes", "1", "允许", "同意"):
+                self.say(_color(f"  [已允许] {tool_name}", _Ansi.GREEN))
+                return ApprovalResult("allow")
+            if raw in ("a", "always", "allow_always", "始终允许", "总是允许"):
+                self.say(_color(f"  [本会话始终允许] {tool_name}", _Ansi.GREEN))
+                return ApprovalResult("allow_always")
+            self.say(_color(f"  [已拒绝] {tool_name}", _Ansi.RED))
+            return ApprovalResult("deny")
+        finally:
+            if sp is not None and getattr(sp, "_enabled", False):
+                sp.start("正在理解问题…")
+
+
+def _print_permissions(cfg: AgenticConfig, pipe: Any, say: Callable[[Any], None]) -> None:
+    pc = cfg.permissions
+    pm = getattr(pipe, "permissions", None)
+    active = pc.active_mode()
+    say(_color(f"权限校验: {'已启用' if pc.enabled else '未启用'} | "
+               f"当前模式: {pc.mode} — {active.description}", _Ansi.CYAN))
+    say(f"自定义规则组: allow={pc.allow} ask={pc.ask} deny={pc.deny}")
+    if pm is not None:
+        say(f"会话内始终允许: {sorted(pm._session_allow)} | 交互审批: "
+            f"{'已启用' if pm.approval_handler is not None else '未启用（ask 将拒绝）'}")
+    say(_color("可用模式（allow / ask / deny 工具列表）:", _Ansi.DIM))
+    for name, m in pc.modes.items():
+        mark = "*" if name == pc.mode else " "
+        say(_color(
+            f" {mark} {name:8s} allow={m.allow} ask={m.ask} deny={m.deny}", _Ansi.DIM
+        ))
+    say(_color(
+        "用法: /permissions mode <name> | /permissions allow|ask|deny <工具或通配> "
+        "| /permissions remove <kind> <pattern> | /permissions reset | /permissions test <tool>",
+        _Ansi.DIM,
+    ))
+
+
+def _handle_permission_command(
+    cfg: AgenticConfig, tokens: list[str], pipe: Any, say: Callable[[Any], None]
+) -> None:
+    pc = cfg.permissions
+    args = tokens[1:]
+    if not args or args[0] in ("show", "list"):
+        _print_permissions(cfg, pipe, say)
+        return
+    op = args[0].lower()
+    if op == "mode" and len(args) >= 2:
+        try:
+            pc.set_mode(args[1])
+        except ValueError as exc:
+            say(_color(f"[permissions] {exc}", _Ansi.RED))
+            return
+        say(_color(f"[permissions] 已切换模式: {pc.mode}", _Ansi.GREEN))
+        return
+    if op in ("allow", "ask", "deny") and len(args) >= 2:
+        pc.add_rule(op, args[1])
+        say(_color(f"[permissions] 已添加 {op}: {args[1]}", _Ansi.GREEN))
+        return
+    if op == "remove" and len(args) >= 3:
+        ok = pc.remove_rule(args[1], args[2])  # type: ignore[arg-type]
+        say(_color(f"[permissions] {'已移除' if ok else '未找到'} {args[1]}: {args[2]}",
+                   _Ansi.GREEN if ok else _Ansi.YELLOW))
+        return
+    if op == "reset":
+        pc.allow.clear(); pc.ask.clear(); pc.deny.clear()
+        if pipe is not None and hasattr(pipe, "permissions"):
+            pipe.permissions.reset_session()
+        say(_color("[permissions] 已清空自定义规则与会话记忆", _Ansi.GREEN))
+        return
+    if op == "test" and len(args) >= 2:
+        pm = getattr(pipe, "permissions", None)
+        decision = pm.decide(args[1]) if pm is not None else pc.decide(args[1])
+        say(f"[permissions] {args[1]} -> {decision} (mode={pc.mode})")
+        return
+    say(_color("[permissions] 参数有误，输入 /permissions 查看用法", _Ansi.YELLOW))
+
+
 def _init_input_support() -> None:
     """TTY 下启用历史记录与 /cmd 的 Tab 补全（对齐 cli/cli.py 的输入体验）。"""
     if not sys.stdin.isatty():
@@ -486,7 +605,7 @@ def _init_input_support() -> None:
             pass
         names = sorted({"/" + c for c in COMMANDS} | {
             "/help", "/exit", "/quit", "/new", "/session", "/config",
-            "/chat", "/repl",
+            "/permissions", "/chat", "/repl",
         })
 
         def complete(text: str, state: int) -> str | None:
@@ -535,13 +654,20 @@ def _handle_query(
     conversation_id: str,
     user_id: str,
     say: Callable[[Any], None] = print,
+    spinner_box: dict[str, Any] | None = None,
 ) -> None:
     rid = new_request_id()
     with _spinner(cfg, "正在理解问题…") as sp:
-        resp = pipe.handle(
-            query, conversation_id=conversation_id, session_id=session_id,
-            request_id=rid, user_id=user_id, progress=sp.on_event,
-        )
+        if spinner_box is not None:
+            spinner_box["current"] = sp
+        try:
+            resp = pipe.handle(
+                query, conversation_id=conversation_id, session_id=session_id,
+                request_id=rid, user_id=user_id, progress=sp.on_event,
+            )
+        finally:
+            if spinner_box is not None:
+                spinner_box["current"] = None
     say(f"[{resp.intent} | {resp.route_reason} | cache={resp.cache_hit or '-'} | "
         f"request={rid}] {resp.answer}")
 
@@ -556,6 +682,7 @@ def _interactive_loop(
     """交互式入口：自然语言走多轮会话，``/cmd`` 调用原有子命令。"""
     _init_input_support()
     cfg = _cfg(args)
+    cfg.permissions.enabled = True  # 交互终端始终启用执行前权限校验
     read = input_fn or input
     say = out or print
     factory = pipe_factory or AgenticPipeline
@@ -563,9 +690,12 @@ def _interactive_loop(
     conv = getattr(args, "conversation_id", None) or sid
     uid = getattr(args, "user_id", None) or "default"
     pipe: Any = None
+    spinner_box: dict[str, Any] = {"current": None}
+    approval = _ApprovalBridge(read, say, spinner_box)
 
     say(_color("Kat Agentic RAG 智能客服", _Ansi.CYAN))
-    say(f"session_id={sid} | conversation_id={conv} | user_id={uid}")
+    say(f"session_id={sid} | conversation_id={conv} | user_id={uid} | "
+        f"permission_mode={cfg.permissions.mode}")
     say(_color("Ready. 直接输入问题进行多轮咨询，输入 /help 查看命令，/exit 退出。", _Ansi.DIM))
 
     def get_pipe() -> Any:
@@ -573,6 +703,8 @@ def _interactive_loop(
         if pipe is None:
             try:
                 pipe = factory(cfg)
+                if hasattr(pipe, "set_approval_handler"):
+                    pipe.set_approval_handler(approval)
             except Exception as exc:  # noqa: BLE001 - 保持终端可用
                 say(_color(f"[初始化失败] {exc}", _Ansi.RED))
                 say(_color("模型/依赖就绪后再次提问即可；/skills、/tables、/logs 等命令仍可用。",
@@ -594,7 +726,8 @@ def _interactive_loop(
             p = get_pipe()
             if p is not None:
                 _handle_query(cfg, p, line, session_id=sid,
-                              conversation_id=conv, user_id=uid, say=say)
+                              conversation_id=conv, user_id=uid, say=say,
+                              spinner_box=spinner_box)
             continue
 
         try:
@@ -631,7 +764,16 @@ def _interactive_loop(
                 "db_path": cfg.db_path, "skills_dir": cfg.skills_dir,
                 "embed_model": cfg.embed_model, "spinner": cfg.spinner,
                 "log_dir": cfg.log_dir, "log_enabled": cfg.log_enabled,
+                "permission_mode": cfg.permissions.mode,
+                "permissions": {
+                    "allow": cfg.permissions.allow,
+                    "ask": cfg.permissions.ask,
+                    "deny": cfg.permissions.deny,
+                },
             }, ensure_ascii=False, indent=2))
+            continue
+        if cmd == "permissions":
+            _handle_permission_command(cfg, tokens, pipe, say)
             continue
         if cmd == "chat":  # 兼容 "/chat 问题"，等价于直接提问
             q = line.split(maxsplit=1)[1].strip() if len(line.split(maxsplit=1)) > 1 else ""
@@ -639,7 +781,8 @@ def _interactive_loop(
                 p = get_pipe()
                 if p is not None:
                     _handle_query(cfg, p, q, session_id=sid,
-                                  conversation_id=conv, user_id=uid, say=say)
+                                  conversation_id=conv, user_id=uid, say=say,
+                                  spinner_box=spinner_box)
             else:
                 say(_color("用法: /chat <问题>", _Ansi.YELLOW))
             continue

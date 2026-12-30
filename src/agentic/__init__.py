@@ -9,6 +9,9 @@ from .knowledge import (
 )
 from .memory import MemoryManager
 from .observability import AgentEvent, EventLogger, EventReporter, configure_logging
+from .permissions import (
+    BUILTIN_MODES, ApprovalResult, PermissionConfig, PermissionManager, PermissionMode,
+)
 from .pipeline import AgenticPipeline, PipelineResponse
 from .retrieval import (
     CrossEncoderReranker, HeuristicReranker, HybridStore, LocalEmbedder,
@@ -26,4 +29,5 @@ __all__ = [
     "HybridStore", "LocalEmbedder", "chunk_text", "tokenize_for_fts",
     "CrossEncoderReranker", "HeuristicReranker", "create_reranker",
     "AgentEvent", "EventLogger", "EventReporter", "configure_logging",
+    "BUILTIN_MODES", "ApprovalResult", "PermissionConfig", "PermissionManager", "PermissionMode",
 ]

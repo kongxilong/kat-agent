@@ -55,6 +55,7 @@ from ..observability import (
     reset_reporter,
     set_reporter,
 )
+from ..permissions import ApprovalHandler, PermissionConfig, PermissionManager
 from .context import ContextManager, ContextResult, count_messages_tokens
 from .interrupt import InterruptController
 from .skills import Skill, select_top_k
@@ -216,6 +217,7 @@ class AgentRuntime:
         backup_llms: list[ChatModel] | None = None,
         context_manager: ContextManager | None = None,
         interrupt: InterruptController | None = None,
+        permissions: PermissionManager | PermissionConfig | None = None,
     ):
         self.cfg = cfg or AgenticConfig.load()
         if self.cfg.log_enabled:
@@ -235,6 +237,14 @@ class AgentRuntime:
         self.context = context_manager or ContextManager(self.cfg, summarizer=self.llm)
         self._owns_interrupt = interrupt is None
         self.interrupt = interrupt or InterruptController(install_signal=True)
+        self.permissions = (
+            permissions if isinstance(permissions, PermissionManager)
+            else PermissionManager(permissions or self.cfg.permissions)
+        )
+
+    def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
+        """注入交互式审批回调；审批阻塞期间 ReAct 图保持挂起，结果返回后继续执行。"""
+        self.permissions.set_approval_handler(handler)
 
     @property
     def model_name(self) -> str:
@@ -265,8 +275,10 @@ class AgentRuntime:
     def _to_langchain_tools(self, names: list[str]) -> list[StructuredTool]:
         """把 ToolRegistry 的 ToolSpec 适配为 LangChain StructuredTool。
 
-        实际执行仍走 ToolRegistry.call，从而完整保留参数校验、超时、指数退避重试
-        与 tool_audit；ToolNode 只负责并发调度与 ToolMessage 封装。
+        执行前先经 PermissionManager.check 校验/审批；通过后走 ToolRegistry.call，
+        完整保留参数校验、超时、指数退避重试与 tool_audit；ToolNode 只负责并发调度
+        与 ToolMessage 封装。拒绝时返回可读的 permission_denied 结果，让 LLM 在
+        当前闭环内继续推理，而不是中断或从头重跑。
         """
         tools: list[StructuredTool] = []
         for name in names:
@@ -276,6 +288,13 @@ class AgentRuntime:
 
             def _make_adapter(tool_name: str):
                 def _call(**kwargs: Any) -> str:
+                    allowed, reason = self.permissions.check(tool_name, kwargs)
+                    if not allowed:
+                        return make_tool_result({
+                            "error": "permission_denied",
+                            "tool": tool_name,
+                            "reason": reason,
+                        })
                     return make_tool_result(self.registry.call(tool_name, kwargs))
 
                 return _call
@@ -620,6 +639,7 @@ class AgentRuntime:
                 history_turns=len(list(history or [])),
                 max_steps=budget,
                 token_window=self.cfg.token_window_for(self.model_name),
+                permission_mode=self.permissions.mode,
             )
             graph = self.build_graph(
                 schemas, chosen_tools, budget, checkpointer=cp, reporter=rep
@@ -684,6 +704,7 @@ class AgentRuntime:
             "checkpointer": type(self.checkpointer).__name__ if self.checkpointer else None,
             "token_window": self.cfg.token_window_for(self.model_name),
             "tool_parallel": self.cfg.tool_parallel,
+            "permission_mode": self.permissions.mode,
         }
 
 

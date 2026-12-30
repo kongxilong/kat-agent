@@ -13,7 +13,9 @@ LLM 容错与上下文窗口：
   AGENTIC.token_window 为默认 token 窗口，model_token_windows 可按模型覆盖；
   AGENTIC.context_* 控制 tool 输出预览、历史截断与历史摘要；
   AGENTIC.tool_parallel / tool_timeout 控制并发工具调用与超时；
-  AGENTIC.log_* 控制运行日志（文本 + JSONL 事件流），spinner 控制终端动画。
+  AGENTIC.log_* 控制运行日志（文本 + JSONL 事件流），spinner 控制终端动画；
+  AGENTIC.permissions 控制工具执行前权限模式与 allow/ask/deny 规则组
+  （KAT_AGENTIC_PERMISSION_MODE 等环境变量可覆盖）。
 """
 
 from __future__ import annotations
@@ -25,6 +27,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+
+from .permissions import PermissionConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -166,6 +170,7 @@ class AgenticConfig:
     spinner: bool = True
 
     llm: LLMConfig = field(default_factory=LLMConfig)
+    permissions: PermissionConfig = field(default_factory=PermissionConfig)
     raw: dict[str, Any] = field(default_factory=dict)
 
     def token_window_for(self, model_name: str = "") -> int:
@@ -268,5 +273,6 @@ class AgenticConfig:
             log_preview_chars=_env_int("KAT_AGENTIC_LOG_PREVIEW_CHARS", section.get("log_preview_chars", 500)),
             spinner=_env_bool("KAT_AGENTIC_SPINNER", section.get("spinner", True)),
             llm=llm,
+            permissions=PermissionConfig.from_dict(section.get("permissions") or {}),
             raw=section,
         )

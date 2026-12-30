@@ -1,0 +1,415 @@
+# Copyright (c) 2026 Kat Tech
+# SPDX-License-Identifier: Apache-2.0
+"""工具执行前权限校验与交互式审批（对齐 Claude Code 的权限模型）。
+
+两层能力：
+1. **权限模式**：``default / auto / plan / ask / deny``，每种模式自带
+   ``allow / ask / deny`` 三类工具列表（支持 ``*`` 通配符与前缀匹配，如 ``create_*``）；
+2. **自定义规则组**：配置中的 ``permissions.allow / ask / deny`` 在模式之上叠加，
+   分别代表「允许的工具组 / 需要询问的工具组 / 拒绝使用的工具组」。
+
+判定优先级：**规则具体度优先**（精确工具名 > 前缀通配 > ``*``），
+具体度相同时按 ``deny > ask > allow``，无匹配规则时默认 ``ask``。
+因此 ``auto`` 模式下配置 ``deny: [create_ticket]`` 可精确禁用单个工具，
+``default`` 模式下配置 ``allow: [create_ticket]`` 可精确放行单个工具。
+
+审批闭环：``PermissionManager.check`` 在工具真正执行前调用；当判定为 ``ask`` 时，
+调用注入的 ``approval_handler``（CLI 终端与用户交互），拿到审批结果后继续当前
+LangGraph 执行流，无需从头重跑。拒绝时返回可读的拒绝结果供 LLM 继续推理。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import threading
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal
+
+
+PermissionDecision = Literal["allow", "ask", "deny"]
+ApprovalChoice = Literal["allow", "allow_always", "deny"]
+RuleKind = Literal["allow", "ask", "deny"]
+
+# 审批回调：返回 True / "allow" / "allow_always" / "always" / "a" / False / "deny" / "n"
+# 或 ApprovalResult；抛异常与 None 均按拒绝处理。
+ApprovalHandler = Callable[[str, dict[str, Any], str], "ApprovalResult | bool | str | None"]
+
+
+@dataclass
+class ApprovalResult:
+    decision: ApprovalChoice = "deny"
+    reason: str = ""
+
+
+@dataclass
+class PermissionMode:
+    """单一权限模式的工具清单。"""
+
+    name: str
+    description: str = ""
+    allow: list[str] = field(default_factory=list)
+    ask: list[str] = field(default_factory=list)
+    deny: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, name: str, data: dict[str, Any]) -> "PermissionMode":
+        return cls(
+            name=name,
+            description=str(data.get("description", "")),
+            allow=_as_rules(data.get("allow")),
+            ask=_as_rules(data.get("ask")),
+            deny=_as_rules(data.get("deny")),
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "description": self.description,
+            "allow": list(self.allow),
+            "ask": list(self.ask),
+            "deny": list(self.deny),
+        }
+
+
+# 只读工具：查询、检索、自反思；写操作：知识入库、创建工单
+_READ_ONLY_TOOLS = ["knowledge_search", "crag_reflect", "query_order"]
+_WRITE_TOOLS = ["knowledge_ingest", "create_ticket"]
+
+BUILTIN_MODES: dict[str, PermissionMode] = {
+    "default": PermissionMode(
+        name="default",
+        description="只读工具自动放行，其余工具需用户审批（推荐）",
+        allow=list(_READ_ONLY_TOOLS),
+        ask=["*"],
+        deny=[],
+    ),
+    "auto": PermissionMode(
+        name="auto",
+        description="自动放行所有工具，仅受自定义 deny 规则约束",
+        allow=["*"],
+        ask=[],
+        deny=[],
+    ),
+    "plan": PermissionMode(
+        name="plan",
+        description="只读规划模式：仅放行只读工具，禁止写入/副作用工具",
+        allow=list(_READ_ONLY_TOOLS),
+        ask=[],
+        deny=["*"],
+    ),
+    "ask": PermissionMode(
+        name="ask",
+        description="严格审批模式：所有工具调用都需用户确认",
+        allow=[],
+        ask=["*"],
+        deny=[],
+    ),
+    "deny": PermissionMode(
+        name="deny",
+        description="禁止模式：拒绝一切工具调用",
+        allow=[],
+        ask=[],
+        deny=["*"],
+    ),
+}
+
+
+def _as_rules(value: Any) -> list[str]:
+    """兼容列表与逗号分隔字符串。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        items = value.split(",")
+    elif isinstance(value, (list, tuple, set)):
+        items = [str(x) for x in value]
+    else:
+        return []
+    return list(dict.fromkeys(x.strip() for x in items if str(x).strip()))
+
+
+def _match(pattern: str, tool_name: str) -> bool:
+    """``*`` 通配：支持 ``*``、``create_*``、``*_ticket`` 与精确匹配。"""
+    if pattern == "*" or pattern == tool_name:
+        return True
+    if "*" not in pattern:
+        return False
+    parts = pattern.split("*")
+    if not tool_name.startswith(parts[0]):
+        return False
+    if len(parts) == 2:
+        return tool_name.endswith(parts[1]) and len(tool_name) >= len(parts[0]) + len(parts[1])
+    # 多通配符：按顺序贪心匹配
+    pos = 0
+    for i, part in enumerate(parts):
+        if not part:
+            continue
+        idx = tool_name.find(part, pos)
+        if idx < 0:
+            return False
+        if i == 0 and idx != 0:
+            return False
+        pos = idx + len(part)
+    return not parts[-1] or tool_name.endswith(parts[-1])
+
+
+def _specificity(pattern: str) -> int:
+    """精确匹配最高，其次带具体字符的前缀/通配，最后 ``*``。"""
+    if "*" not in pattern:
+        return 1000 + len(pattern)
+    return len(pattern.replace("*", ""))
+
+
+_RANK: dict[RuleKind, int] = {"allow": 1, "ask": 2, "deny": 3}
+
+
+def _emit(event_name: str, **data: Any) -> None:
+    """延迟导入避免与 config 形成循环依赖；无运行上下文时静默。"""
+    from .observability import emit
+
+    emit(event_name, **data)
+
+
+@dataclass
+class PermissionConfig:
+    # 未显式配置权限、也未注入审批回调时默认关闭，避免破坏既有程序化调用；
+    # 交互终端、AGENTIC.permissions 配置、--permission-mode 与 /permissions 均会启用。
+    enabled: bool = False
+    mode: str = "default"
+    allow: list[str] = field(default_factory=list)
+    ask: list[str] = field(default_factory=list)
+    deny: list[str] = field(default_factory=list)
+    modes: dict[str, PermissionMode] = field(
+        default_factory=lambda: copy.deepcopy(BUILTIN_MODES)
+    )
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None = None) -> "PermissionConfig":
+        data = data or {}
+        modes = copy.deepcopy(BUILTIN_MODES)
+        for name, raw in (data.get("modes") or {}).items():
+            if isinstance(raw, dict):
+                modes[str(name)] = PermissionMode.from_dict(str(name), raw)
+        env_keys = (
+            "KAT_AGENTIC_PERMISSION_MODE", "KAT_AGENTIC_PERMISSIONS_ALLOW",
+            "KAT_AGENTIC_PERMISSIONS_ASK", "KAT_AGENTIC_PERMISSIONS_DENY",
+        )
+        env_active = any(k in os.environ for k in env_keys)
+        enabled = bool(data.get("enabled", bool(data) or env_active))
+        mode = str(os.environ.get("KAT_AGENTIC_PERMISSION_MODE") or data.get("mode") or "default")
+        if mode not in modes:
+            mode = "default"
+        return cls(
+            enabled=enabled,
+            mode=mode,
+            allow=_as_rules(os.environ.get("KAT_AGENTIC_PERMISSIONS_ALLOW", data.get("allow"))),
+            ask=_as_rules(os.environ.get("KAT_AGENTIC_PERMISSIONS_ASK", data.get("ask"))),
+            deny=_as_rules(os.environ.get("KAT_AGENTIC_PERMISSIONS_DENY", data.get("deny"))),
+            modes=modes,
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "mode": self.mode,
+            "allow": list(self.allow),
+            "ask": list(self.ask),
+            "deny": list(self.deny),
+            "available_modes": {
+                name: m.as_dict() for name, m in self.modes.items()
+            },
+        }
+
+    def active_mode(self) -> PermissionMode:
+        return self.modes.get(self.mode) or BUILTIN_MODES["default"]
+
+    def set_mode(self, mode: str) -> None:
+        if mode not in self.modes:
+            raise ValueError(f"未知权限模式: {mode}（可选: {', '.join(self.modes)}）")
+        self.mode = mode
+        self.enabled = True
+
+    def add_rule(self, kind: RuleKind, pattern: str) -> None:
+        if kind not in ("allow", "ask", "deny"):
+            raise ValueError(f"未知规则类型: {kind}（可选 allow/ask/deny）")
+        self.enabled = True
+        rules = getattr(self, kind)
+        if pattern not in rules:
+            rules.append(pattern)
+
+    def remove_rule(self, kind: RuleKind, pattern: str) -> bool:
+        if kind not in ("allow", "ask", "deny"):
+            raise ValueError(f"未知规则类型: {kind}（可选 allow/ask/deny）")
+        rules = getattr(self, kind)
+        if pattern in rules:
+            rules.remove(pattern)
+            return True
+        return False
+
+    def effective_rules(self) -> list[tuple[RuleKind, str]]:
+        """模式自带规则 + 自定义规则组（后者叠加在前，便于查看）。"""
+        m = self.active_mode()
+        out: list[tuple[RuleKind, str]] = []
+        for kind in ("allow", "ask", "deny"):
+            out.extend((kind, p) for p in getattr(m, kind))
+            out.extend((kind, p) for p in getattr(self, kind))
+        return out
+
+    def decide(self, tool_name: str, arguments: dict[str, Any] | None = None) -> PermissionDecision:
+        best: tuple[int, int, PermissionDecision] = (-1, -1, "ask")
+        for kind, pattern in self.effective_rules():
+            if not _match(pattern, tool_name):
+                continue
+            cand = (_specificity(pattern), _RANK[kind], kind)
+            if (cand[0], cand[1]) >= (best[0], best[1]):
+                best = (cand[0], cand[1], cand[2])
+        return best[2]
+
+
+def _parse_approval(raw: ApprovalResult | bool | str | None) -> tuple[ApprovalChoice, str]:
+    if isinstance(raw, ApprovalResult):
+        return raw.decision, raw.reason
+    if raw is True:
+        return "allow", ""
+    if raw is False or raw is None:
+        return "deny", ""
+    text = str(raw).strip().lower()
+    if text in ("y", "yes", "1", "allow", "true", "ok", "允许", "同意"):
+        return "allow", ""
+    if text in ("a", "always", "allow_always", "allow-always", "始终允许", "总是允许"):
+        return "allow_always", ""
+    return "deny", ""
+
+
+class PermissionManager:
+    """执行前权限闸门 + 审批回调调度。
+
+    ``check`` 返回 ``(allowed, reason)``；拒绝时不抛异常，由调用方把拒绝原因
+    作为工具结果反馈给 LLM，保证当前 ReAct 闭环可以继续执行。
+    """
+
+    def __init__(
+        self,
+        config: PermissionConfig | None = None,
+        approval_handler: ApprovalHandler | None = None,
+    ):
+        self.config = config or PermissionConfig()
+        self.approval_handler = approval_handler
+        self._lock = threading.RLock()
+        self._session_allow: set[str] = set()
+        self._session_deny: set[str] = set()
+
+    @property
+    def mode(self) -> str:
+        return self.config.mode
+
+    def set_mode(self, mode: str) -> None:
+        with self._lock:
+            self.config.set_mode(mode)
+
+    def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
+        self.approval_handler = handler
+        if handler is not None:
+            self.config.enabled = True
+
+    def reset_session(self) -> None:
+        with self._lock:
+            self._session_allow.clear()
+            self._session_deny.clear()
+
+    def decide(self, tool_name: str, arguments: dict[str, Any] | None = None) -> PermissionDecision:
+        with self._lock:
+            if tool_name in self._session_allow:
+                return "allow"
+            if tool_name in self._session_deny:
+                return "deny"
+        return self.config.decide(tool_name, arguments)
+
+    def check(
+        self, tool_name: str, arguments: dict[str, Any] | None = None
+    ) -> tuple[bool, str]:
+        if not self.config.enabled and self.approval_handler is None:
+            return True, "permissions_disabled"
+        args = arguments or {}
+        decision = self.decide(tool_name, args)
+        if decision == "allow":
+            _emit(
+                "permission_allowed",
+                message=f"权限放行工具 {tool_name}",
+                tool=tool_name, mode=self.mode, decision=decision, arguments=args,
+            )
+            return True, "allowed"
+
+        if decision == "deny":
+            reason = f"工具 {tool_name} 被权限策略拒绝（mode={self.mode}）"
+            _emit(
+                "permission_denied",
+                message=reason,
+                tool=tool_name, mode=self.mode, decision=decision, arguments=args,
+            )
+            return False, reason
+
+        handler = self.approval_handler
+        if handler is None:
+            reason = (
+                f"工具 {tool_name} 需要审批，但当前无交互审批通道，已拒绝执行"
+                f"（mode={self.mode}；可在交互终端运行或使用 auto 模式）"
+            )
+            _emit(
+                "permission_denied",
+                message=reason,
+                tool=tool_name, mode=self.mode, decision="ask", arguments=args,
+            )
+            return False, reason
+
+        # 并行工具调用可能同时触发审批，用锁串行化终端输入
+        with self._lock:
+            _emit(
+                "permission_request",
+                message=f"请求审批工具 {tool_name}…",
+                tool=tool_name, mode=self.mode, arguments=args,
+            )
+            try:
+                raw = handler(tool_name, args, self.mode)
+            except Exception as exc:  # noqa: BLE001 - 审批异常一律按拒绝处理
+                choice, note = "deny", f"审批异常: {exc}"
+            else:
+                choice, note = _parse_approval(raw)
+
+            if choice == "allow_always":
+                self._session_allow.add(tool_name)
+            _emit(
+                "permission_approval",
+                message=f"工具 {tool_name} 审批结果: {choice}",
+                tool=tool_name, mode=self.mode, decision=choice,
+                approved=choice != "deny", reason=note, arguments=args,
+            )
+            if choice == "deny":
+                reason = f"用户拒绝执行工具 {tool_name}"
+                if note:
+                    reason += f"（{note}）"
+                return False, reason
+            return True, "user_approved"
+
+    def summary(self) -> dict[str, Any]:
+        """供 /permissions 与 /config 展示。"""
+        return {
+            "enabled": self.config.enabled,
+            "mode": self.mode,
+            "modes": {
+                name: {
+                    "description": m.description,
+                    "allow": list(m.allow),
+                    "ask": list(m.ask),
+                    "deny": list(m.deny),
+                }
+                for name, m in self.config.modes.items()
+            },
+            "rules": {
+                "allow": list(self.config.allow),
+                "ask": list(self.config.ask),
+                "deny": list(self.config.deny),
+            },
+            "session_allow": sorted(self._session_allow),
+            "approval_handler": self.approval_handler is not None,
+        }

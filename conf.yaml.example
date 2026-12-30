@@ -68,6 +68,18 @@ AGENTIC:
   log_console: false
   log_preview_chars: 500
   spinner: true   # 终端转圈动画（非 TTY 自动静默）
+  # 工具执行前权限校验（对齐 Claude Code 模式 + allow/ask/deny 规则组）
+  # 模式: default(只读放行,其余审批) / auto(全部放行) / plan(只读) / ask(全部审批) / deny(全部拒绝)
+  # 规则支持工具名与 * 通配符（如 create_*）；具体度优先，同级 deny > ask > allow
+  permissions:
+    enabled: true
+    mode: default
+    allow: []       # 允许直接执行的工具组
+    ask: []         # 需要用户审批的工具组
+    deny: []        # 拒绝执行的工具组
+    # 也可自定义模式:
+    # modes:
+    #   custom: {description: "自定义", allow: [knowledge_search], ask: [create_*], deny: [knowledge_ingest]}
   # 配置真实 OpenAI 兼容模型后，evaluate --quality ragas 会启用 RAGAS LLM 评判
   # LLM:
   #   base_url: https://api.deepseek.com
