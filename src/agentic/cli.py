@@ -33,6 +33,7 @@ from .observability import (
     new_request_id,
     new_session_id,
     safe_session_dir,
+    set_session_context,
     set_session_logger,
 )
 from .permissions import ApprovalResult
@@ -260,6 +261,7 @@ def cmd_chat(args: argparse.Namespace) -> None:
     rid = args.request_id or new_request_id()
     conv = args.conversation_id or sid
     set_session_logger(sid, cfg=cfg)
+    set_session_context(sid)
     with _spinner(cfg, "正在理解问题…") as sp:
         resp = pipe.handle(
             args.query, conversation_id=conv, session_id=sid, request_id=rid,
@@ -316,6 +318,7 @@ def cmd_demo(args: argparse.Namespace) -> None:
         rep = pipe.ingestor.ingest_dir(kb, mode="full")
     sid = args.session_id or new_session_id()
     set_session_logger(sid, cfg=cfg)
+    set_session_context(sid)
     print(f"[demo] 入库 {rep.added} 篇文档 / {rep.chunks} 个切片 | session_id={sid}")
     for q in [
         "你好",
@@ -474,7 +477,10 @@ def cmd_logs(args: argparse.Namespace) -> None:
         print(json.dumps(events, ensure_ascii=False, indent=2))
         return
     for ev in events:
-        data = " | ".join(f"{k}={v}" for k, v in ev.get("data", {}).items() if v != "")
+        data = " | ".join(
+            f"{k}={v}" for k, v in ev.get("data", {}).items()
+            if v != "" and k != "session_id"  # session_id 已在 [ids] 中展示
+        )
         ids = " ".join(
             f"{k}={ev.get(k)}" for k in ("session_id", "conversation_id", "request_id", "run_id")
             if ev.get(k)
@@ -748,11 +754,12 @@ def _handle_query(
 
 
 def _activate_session(cfg: AgenticConfig, session_id: str) -> None:
-    """把全局日志器切到当前 session 的日志目录（关闭分会话模式时回到根目录）。"""
+    """把全局日志器与日志上下文切到当前 session（关闭分会话模式时回到根目录）。"""
     if cfg.log_per_session:
         set_session_logger(session_id, cfg=cfg)
     else:
         set_session_logger(None, cfg=cfg)
+    set_session_context(session_id)
 
 
 def _list_sessions(
@@ -825,6 +832,7 @@ def _interactive_loop(
             continue
         if not line:
             continue
+        set_session_context(sid)
         if line.lower() in ("exit", "quit"):
             say("Bye.")
             return

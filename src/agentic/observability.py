@@ -47,6 +47,12 @@ logger = logging.getLogger("kat.agentic")
 _CURRENT_REPORTER: contextvars.ContextVar["EventReporter | None"] = contextvars.ContextVar(
     "kat_agentic_reporter", default=None
 )
+_CURRENT_SESSION_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "kat_agentic_session_id", default=""
+)
+_CURRENT_REQUEST_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "kat_agentic_request_id", default=""
+)
 _DEFAULT_EVENT_LOGGER: "EventLogger | None" = None
 _DEFAULT_LOCK = threading.RLock()
 _SESSION_LOGGERS: dict[tuple[Any, ...], "EventLogger"] = {}
@@ -123,8 +129,8 @@ class EventReporter:
         event_logger: "EventLogger | None" = None,
         progress: Callable[[AgentEvent], None] | None = None,
     ):
-        self.session_id = session_id
-        self.conversation_id = conversation_id
+        self.session_id = str(session_id or new_session_id())
+        self.conversation_id = conversation_id or self.session_id
         self.request_id = request_id or new_request_id()
         self.user_id = user_id
         # 单次请求默认只跑一次 Agent，run_id 与 request_id 对齐；显式传入可分离
@@ -132,10 +138,17 @@ class EventReporter:
         self.event_logger = event_logger
         self.progress = progress
         self.events: list[AgentEvent] = []
+        # 让同一运行上下文中的 stdlib / 第三方库日志也能携带 session_id
+        _CURRENT_SESSION_ID.set(self.session_id)
+        _CURRENT_REQUEST_ID.set(self.request_id)
 
     def emit(self, name: str, *, message: str = "", step: int = 0, **data: Any) -> AgentEvent:
+        _CURRENT_SESSION_ID.set(self.session_id)
+        _CURRENT_REQUEST_ID.set(self.request_id)
+        payload = dict(data)
+        payload.setdefault("session_id", self.session_id)
         ev = AgentEvent(
-            name=name, run_id=self.run_id, step=step, message=message, data=data,
+            name=name, run_id=self.run_id, step=step, message=message, data=payload,
             session_id=self.session_id, conversation_id=self.conversation_id,
             request_id=self.request_id, user_id=self.user_id,
         )
@@ -154,12 +167,27 @@ def get_reporter() -> EventReporter | None:
     return _CURRENT_REPORTER.get()
 
 
+def set_session_context(session_id: str, request_id: str = "") -> None:
+    """在运行前设置当前 session 上下文，让初始化阶段的 stdlib 日志也带 session_id。"""
+    _CURRENT_SESSION_ID.set(str(session_id or ""))
+    _CURRENT_REQUEST_ID.set(str(request_id or ""))
+
+
+def get_session_context() -> tuple[str, str]:
+    return _CURRENT_SESSION_ID.get(), _CURRENT_REQUEST_ID.get()
+
+
 def set_reporter(reporter: EventReporter | None) -> contextvars.Token:
+    if reporter is not None:
+        _CURRENT_SESSION_ID.set(reporter.session_id)
+        _CURRENT_REQUEST_ID.set(reporter.request_id)
     return _CURRENT_REPORTER.set(reporter)
 
 
 def reset_reporter(token: contextvars.Token) -> None:
     _CURRENT_REPORTER.reset(token)
+    _CURRENT_SESSION_ID.set("")
+    _CURRENT_REQUEST_ID.set("")
 
 
 def emit(event_name: str, *, message: str = "", step: int = 0, **data: Any) -> None:
@@ -167,6 +195,49 @@ def emit(event_name: str, *, message: str = "", step: int = 0, **data: Any) -> N
     reporter = _CURRENT_REPORTER.get()
     if reporter is not None:
         reporter.emit(event_name, message=message, step=step, **data)
+
+
+class _SessionRecordFilter(logging.Filter):
+    """给每条 LogRecord 补齐 session_id / request_id，供格式化器与桥接日志使用。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not getattr(record, "session_id", ""):
+            record.session_id = _CURRENT_SESSION_ID.get() or "-"
+        if not getattr(record, "request_id", ""):
+            record.request_id = _CURRENT_REQUEST_ID.get() or "-"
+        return True
+
+
+class _StdlibBridgeHandler(logging.Handler):
+    """把运行期 stdlib / 第三方库日志转发到当前 session 的 agentic.log。
+
+    仅在存在活动 session 上下文时生效；结构化事件已由 EventLogger 写入，不重复转发。
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        sid = _CURRENT_SESSION_ID.get()
+        if not sid or record.name.startswith("kat.agentic."):
+            return
+        try:
+            rep = _CURRENT_REPORTER.get()
+            el = rep.event_logger if (rep is not None and rep.event_logger is not None) else None
+            if el is None or el.session_id != sid:
+                el = get_session_logger(sid)
+            if not el.enabled:
+                return
+            record.session_id = sid
+            record.request_id = _CURRENT_REQUEST_ID.get() or "-"
+            el._logger.handle(record)
+        except Exception:  # pragma: no cover - 观测失败不能影响主链路
+            pass
+
+
+def install_stdlib_bridge() -> None:
+    """幂等安装全局 stdlib 日志桥接（把非结构化日志也归入会话日志）。"""
+    root = logging.getLogger()
+    if any(isinstance(h, _StdlibBridgeHandler) for h in root.handlers):
+        return
+    root.addHandler(_StdlibBridgeHandler())
 
 
 class _JsonLineHandler(logging.Handler):
@@ -266,10 +337,11 @@ class EventLogger:
             for h in list(self._logger.handlers):
                 self._logger.removeHandler(h)
                 h.close()
+            self._logger.addFilter(_SessionRecordFilter())
             fmt = (
-                "%(asctime)s | %(levelname)-7s | %(message)s"
+                "%(asctime)s | %(levelname)-7s | session_id=%(session_id)s | %(message)s"
                 if self.json_format
-                else "%(asctime)s | KatAgentic | %(levelname)-7s | %(message)s"
+                else "%(asctime)s | KatAgentic | %(levelname)-7s | session_id=%(session_id)s | %(message)s"
             )
             formatter = logging.Formatter(fmt, datefmt="%H:%M:%S")
             text_handler = RotatingFileHandler(
@@ -417,6 +489,7 @@ class EventLogger:
 def configure_logging(cfg: AgenticConfig | None = None, **kwargs: Any) -> EventLogger:
     """初始化全局默认 EventLogger（幂等）；支持 ``session_id`` 分会话目录。"""
     global _DEFAULT_EVENT_LOGGER
+    install_stdlib_bridge()
     with _DEFAULT_LOCK:
         for old in _SESSION_LOGGERS.values():
             old.close()
@@ -430,6 +503,7 @@ def configure_logging(cfg: AgenticConfig | None = None, **kwargs: Any) -> EventL
 def get_event_logger() -> EventLogger:
     global _DEFAULT_EVENT_LOGGER
     if _DEFAULT_EVENT_LOGGER is None:
+        install_stdlib_bridge()
         _DEFAULT_EVENT_LOGGER = EventLogger()
     return _DEFAULT_EVENT_LOGGER
 
@@ -451,7 +525,7 @@ def get_session_logger(
         logger_obj = _SESSION_LOGGERS.get(key)
         if logger_obj is None:
             logger_obj = EventLogger(
-                cfg, session_id=session_id, per_session=kwargs.pop("per_session", True),
+                base, session_id=session_id, per_session=kwargs.pop("per_session", True),
                 **kwargs,
             )
             _SESSION_LOGGERS[key] = logger_obj
@@ -484,12 +558,13 @@ def make_reporter(
     cfg: AgenticConfig | None = None,
 ) -> EventReporter:
     """构造运行级 EventReporter；默认按 session 分文件夹落盘，enabled=False 禁用落盘。"""
+    session_id = str(session_id or new_session_id())
     event_logger = None
     if enabled is not False:
         base_cfg = cfg or get_event_logger().cfg
         if log_dir is not None:
             event_logger = EventLogger(log_dir=log_dir, session_id=session_id, cfg=base_cfg)
-        elif session_id and base_cfg.log_per_session:
+        elif base_cfg.log_per_session:
             event_logger = get_session_logger(session_id, cfg=base_cfg)
         else:
             event_logger = get_event_logger()

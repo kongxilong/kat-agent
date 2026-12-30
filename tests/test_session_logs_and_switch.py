@@ -121,3 +121,38 @@ def test_cli_session_switch_and_log_reads(tmp_path: Path, capsys) -> None:
     assert (base / "sess_old" / "agentic_events.jsonl").exists()
     assert json.loads((base / "sess_old" / "agentic_events.jsonl").read_text(encoding="utf-8"))["session_id"] == "sess_old"
     assert out[-1] == "Bye."
+
+
+def test_all_log_records_have_session_id(tmp_path: Path) -> None:
+    import logging
+
+    from src.agentic.observability import (
+        install_stdlib_bridge,
+        make_reporter,
+        reset_reporter,
+        set_reporter,
+    )
+
+    cfg = _cfg(tmp_path)
+    install_stdlib_bridge()  # pytest 会临时替换 root handlers，确保桥接在线
+    # 1) 独立构造 reporter 不传 session_id 也会自动生成，保证日志不缺 session_id
+    rep = make_reporter(cfg=cfg)
+    assert rep.session_id.startswith("sess_")
+    tok = set_reporter(rep)
+    try:
+        rep.emit("query_received", query="你好")
+        logging.getLogger("src.agentic.llm").warning("LLM fallback triggered")
+        logging.getLogger("fastembed").error("model unavailable")
+    finally:
+        reset_reporter(tok)
+
+    el = rep.event_logger
+    text = el.text_path.read_text(encoding="utf-8")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    assert len(lines) == 3  # 1 条结构化事件 + 2 条 stdlib/第三方日志
+    assert all(f"session_id={rep.session_id}" in ln for ln in lines)
+    assert "LLM fallback triggered" in text and "model unavailable" in text
+
+    for item in el.read_events():
+        assert item["session_id"] == rep.session_id
+        assert item["data"]["session_id"] == rep.session_id
