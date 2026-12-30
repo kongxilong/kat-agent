@@ -8,6 +8,7 @@ from .knowledge import (
     CRAGReflector, HybridRetriever, KnowledgeIngestor, register_knowledge_tools,
 )
 from .memory import MemoryManager
+from .models import ModelOption, active_model_name, load_model_options
 from .observability import AgentEvent, EventLogger, EventReporter, configure_logging
 from .permissions import (
     BUILTIN_MODES, ApprovalResult, PermissionConfig, PermissionManager, PermissionMode,
@@ -23,6 +24,7 @@ from .tracing import (
     LangSmithConfig, LangSmithTraceCallback, LocalTraceStore, build_callbacks,
 )
 from .storage import TABLE_DOCS, LocalStore
+from .usage import load_session_usage, record_llm_usage, summarize_usage
 
 __all__ = [
     "AgenticConfig", "LLMConfig", "AgentRuntime", "Skill", "ToolRegistry", "load_skills",
@@ -34,6 +36,8 @@ __all__ = [
     "CrossEncoderReranker", "HeuristicReranker", "create_reranker",
     "AgentEvent", "EventLogger", "EventReporter", "configure_logging",
     "SessionInfo", "discover_sessions", "find_session",
+    "ModelOption", "active_model_name", "load_model_options",
+    "record_llm_usage", "load_session_usage", "summarize_usage",
     "BUILTIN_MODES", "ApprovalResult", "PermissionConfig", "PermissionManager", "PermissionMode",
     "LangSmithConfig", "LangSmithTraceCallback", "LocalTraceStore", "build_callbacks",
 ]

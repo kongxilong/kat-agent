@@ -25,6 +25,7 @@ from .config import AgenticConfig
 from .harness import Spinner, load_skills
 from .knowledge import KnowledgeIngestor
 from .memory import MemoryManager
+from .models import active_model_name, build_llm_config, find_model_option, load_model_options
 from .observability import (
     EventReporter,
     configure_logging,
@@ -39,6 +40,7 @@ from .pipeline import AgenticPipeline
 from .sessions import SessionInfo, discover_sessions, find_session
 from .storage import LocalStore, TABLE_DOCS
 from .tracing import LocalTraceStore, format_tree, serve_local_ui
+from .usage import load_all_usage, load_session_usage, summarize_usage, usage_path
 
 
 class _Ansi:
@@ -68,6 +70,10 @@ def _add_db_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--log-dir", default=argparse.SUPPRESS, help="运行日志目录")
     parser.add_argument("--permission-mode", default=argparse.SUPPRESS,
                         help="权限模式（default/auto/plan/ask/deny）")
+    parser.add_argument("--resume", default=argparse.SUPPRESS,
+                        help="启动交互终端时直接续接指定 session（按综合会话目录解析）")
+    parser.add_argument("--no-session-select", action="store_true", default=argparse.SUPPRESS,
+                        help="启动交互终端时不询问，直接创建新 session")
     parser.add_argument("--langsmith-mode", choices=["local", "self_hosted", "off"],
                         default=argparse.SUPPRESS,
                         help="本地 LangSmith 追踪模式（local/self_hosted/off）")
@@ -84,7 +90,10 @@ def _add_session_arg(parser: argparse.ArgumentParser, name: str, help_text: str)
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Kat Agentic RAG 智能客服平台")
     p.add_argument("--db", default=None, help="SQLite 数据库路径（覆盖配置）")
-    p.add_argument("--session-id", default=None, help="交互会话 ID（不填自动生成）")
+    p.add_argument("--session-id", default=None, help="交互会话 ID（不填启动时从已有会话中选择或新建）")
+    p.add_argument("--resume", default=None, help="启动交互终端时直接续接指定 session（按综合会话目录解析）")
+    p.add_argument("--no-session-select", action="store_true",
+                   help="启动交互终端时不询问，直接创建新 session")
     p.add_argument("--conversation-id", default=None, help="业务会话 ID（不填等于 session-id）")
     p.add_argument("--user-id", default="default", help="交互用户 ID")
     p.add_argument("--log-level", default=None, help="运行日志级别（DEBUG/INFO/WARNING/ERROR）")
@@ -168,6 +177,19 @@ def _build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-cache", action="store_true", help="pipeline 模式关闭语义缓存")
     s.add_argument("--save", default=None, help="保存评测报告 JSON 到指定路径")
     _add_session_arg(s, "--session-id", "评测会话 ID（不填自动生成）")
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("model", help="列出当前配置的可选模型（交互终端可用 /model <名称> 切换）")
+    _add_db_arg(s)
+    s.add_argument("name", nargs="?", default=None, help="按槽位名或模型名查看指定模型")
+    s.add_argument("--conf", default=None, help="指定 conf.yaml 路径")
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("stat", help="查看当前 session 的模型与 token 消耗统计")
+    _add_db_arg(s)
+    _add_session_arg(s, "--session-id", "按会话 ID 统计（默认当前会话）")
+    s.add_argument("--all", action="store_true", help="汇总所有 session 的 token 消耗")
+    s.add_argument("--recent", type=int, default=0, help="同时显示最近 N 次模型调用明细")
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("sessions", help="综合当前会话、SQLite 记忆与日志目录列出会话")
@@ -506,6 +528,123 @@ def cmd_sessions(args: argparse.Namespace) -> None:
         print(f"  {i:2d}. {e.session_id}{mark}{suffix}")
 
 
+def _show_models(
+    cfg: AgenticConfig,
+    say: Callable[[Any], None],
+    *,
+    conf_path: str | None = None,
+    name: str | None = None,
+    json_out: bool = False,
+) -> None:
+    options = load_model_options(cfg, conf_path)
+    if name:
+        opt = find_model_option(options, name)
+        if opt is None:
+            say(_color(f"[model] 未找到模型: {name}（输入 /model 查看可选模型）", _Ansi.YELLOW))
+            return
+        if json_out:
+            say(json.dumps(opt.as_dict(), ensure_ascii=False, indent=2))
+            return
+        say(_color(f"[model] {opt.slot} -> {opt.model}", _Ansi.CYAN))
+        say(f"  base_url={opt.base_url or '-'} | token_limit={opt.token_limit} | "
+            f"api_key={'已配置' if opt.api_key_set else '未配置'} | "
+            f"enabled={opt.enabled} | role={opt.role}")
+        if opt.note:
+            say(f"  说明: {opt.note}")
+        return
+    if json_out:
+        say(json.dumps(
+            {"active": active_model_name(cfg), "options": [o.as_dict() for o in options]},
+            ensure_ascii=False, indent=2,
+        ))
+        return
+    active = active_model_name(cfg)
+    say(_color(f"[model] 当前生效模型: {active} | "
+               f"{'真实 API' if cfg.llm.enabled else '离线 MockChatModel（AGENTIC.LLM 未配置）'}",
+               _Ansi.CYAN))
+    say(_color("当前配置的可选模型（来自 conf.yaml / AGENTIC.LLM / KAT_AGENTIC_*）:", _Ansi.DIM))
+    for o in options:
+        mark = "*" if o.role == "active" else ("~" if o.role == "fallback" else " ")
+        note = f" | {o.note}" if o.note else ""
+        say(_color(
+            f" {mark} {o.slot:26s} {o.model:28s} {(o.base_url or '-'):36s} "
+            f"token_limit={o.token_limit} api_key={'已配置' if o.api_key_set else '未配置'}{note}",
+            _Ansi.DIM,
+        ))
+    say(_color("用法: /model <槽位名或模型名> 切换当前会话模型；/model mock 切回离线模型", _Ansi.DIM))
+
+
+def cmd_model(args: argparse.Namespace) -> None:
+    cfg = _cfg(args)
+    _show_models(cfg, print, conf_path=args.conf, name=args.name, json_out=args.json)
+
+
+def _show_stat(
+    cfg: AgenticConfig,
+    session_id: str,
+    conversation_id: str,
+    say: Callable[[Any], None],
+    *,
+    all_sessions: bool = False,
+    recent: int = 0,
+    json_out: bool = False,
+) -> None:
+    records = load_all_usage(cfg=cfg) if all_sessions else load_session_usage(session_id, cfg=cfg)
+    summary = summarize_usage(records)
+    recent_records = records[-max(0, recent):] if recent > 0 else []
+    if json_out:
+        say(json.dumps({
+            "scope": "all" if all_sessions else "session",
+            "session_id": session_id,
+            "conversation_id": conversation_id,
+            "active_model": active_model_name(cfg),
+            "usage_file": None if all_sessions else str(usage_path(session_id, cfg=cfg)),
+            "summary": summary,
+            "recent": recent_records,
+        }, ensure_ascii=False, indent=2))
+        return
+    say(_color(f"[stat] 范围: {'全部 session' if all_sessions else '当前 session'} | "
+               f"session_id={session_id} | conversation_id={conversation_id}", _Ansi.CYAN))
+    say(f"当前模型: {active_model_name(cfg)} "
+        f"({'真实 API' if cfg.llm.enabled else '离线 MockChatModel'})")
+    say(f"模型调用: {summary['calls']} 次（API 精确 {summary['api_calls']} / "
+        f"估算 {summary['estimated_calls']}）")
+    say(f"Token 合计: input={summary['input_tokens']} output={summary['output_tokens']} "
+        f"total={summary['total_tokens']} | cache_read={summary['cache_read_tokens']} "
+        f"cache_creation={summary['cache_creation_tokens']}")
+    if summary["models"]:
+        say(_color("分模型统计:", _Ansi.DIM))
+        for model, m in summary["models"].items():
+            say(_color(
+                f"  {model:28s} calls={m['calls']:3d} input={m['input_tokens']:6d} "
+                f"output={m['output_tokens']:6d} total={m['total_tokens']:6d}", _Ansi.DIM
+            ))
+    else:
+        say(_color("暂无模型调用记录（每次模型调用自动记录到 usage.jsonl）", _Ansi.DIM))
+    if recent_records:
+        say(_color(f"最近 {len(recent_records)} 次调用:", _Ansi.DIM))
+        for r in recent_records:
+            say(_color(
+                f"  {r.get('time', '')} | session={r.get('session_id', '-')} | "
+                f"request={r.get('request_id', '-')} | {r.get('model', '-')} | "
+                f"in={r.get('input_tokens', 0)} out={r.get('output_tokens', 0)} "
+                f"total={r.get('total_tokens', 0)} | {r.get('source', '-')}", _Ansi.DIM
+            ))
+    if not all_sessions:
+        say(_color(f"记录文件: {usage_path(session_id, cfg=cfg)} | "
+                   "用法: /stat [--all] [--recent N] [--json]", _Ansi.DIM))
+
+
+def cmd_stat(args: argparse.Namespace) -> None:
+    cfg = _cfg(args)
+    sid = getattr(args, "session_id", None) or new_session_id()
+    _show_stat(
+        cfg, sid, getattr(args, "conversation_id", None) or sid, print,
+        all_sessions=getattr(args, "all", False),
+        recent=getattr(args, "recent", 0), json_out=args.json,
+    )
+
+
 def cmd_logs(args: argparse.Namespace) -> None:
     cfg = _cfg(args)
     el = get_event_logger()
@@ -573,6 +712,7 @@ COMMANDS: dict[str, Callable[[argparse.Namespace], None]] = {
     "maintain": cmd_maintain, "skills": cmd_skills, "tables": cmd_tables,
     "stats": cmd_stats, "demo": cmd_demo, "search": cmd_search,
     "benchmark": cmd_benchmark, "evaluate": cmd_evaluate,
+    "model": cmd_model, "stat": cmd_stat,
     "sessions": cmd_sessions, "logs": cmd_logs, "traces": cmd_traces,
 }
 
@@ -587,6 +727,8 @@ _INTERACTIVE_HELP = """\
          /new               开启全新会话
          /config            查看当前配置与会话标识
          /permissions       查看/切换权限模式与 allow/ask/deny 工具组
+         /model [名称]      查看当前配置的可选模型，或切换当前会话模型
+         /stat [--all]      查看当前 session 的模型与 token 消耗统计
   查询   /chat <问题>       等价于直接输入问题
          /search <问题>     直接检索知识库 [--mode --top-k --dept --no-rerank --json]
          /logs [选项]       查看运行日志 [--limit --name --session-id --all --json]
@@ -599,8 +741,9 @@ _INTERACTIVE_HELP = """\
          /demo              运行端到端演示
          /benchmark         BEIR 基准评测 [--dataset --modes ...]
          /evaluate <数据集> RAG 评测 [--mode --ks --quality ...]
-  提示   直接输入自然语言问题即进入多轮会话；每个 session 的日志单独存放在
-         <log_dir>/<session_id>/ 下；模型未就绪时仍可使用 /skills、/tables 等。
+  提示   启动时从已有会话中选择续接或新建（--session-id/--resume 跳过选择）；
+         直接输入自然语言问题即进入多轮会话；每次模型调用的 token 用量自动记入
+         <log_dir>/<session_id>/usage.jsonl，可用 /stat 查看；模型未就绪时仍可用 /skills、/tables 等。
 """
 
 
@@ -730,7 +873,7 @@ def _init_input_support() -> None:
             pass
         names = sorted({"/" + c for c in COMMANDS} | {
             "/help", "/exit", "/quit", "/new", "/session", "/sessions", "/switch",
-            "/config", "/permissions", "/traces", "/chat", "/repl",
+            "/config", "/permissions", "/model", "/stat", "/traces", "/chat", "/repl",
         })
 
         def complete(text: str, state: int) -> str | None:
@@ -832,19 +975,80 @@ def _list_sessions(
     say(_color(f"[sessions] 会话来源: 当前 + SQLite 记忆({cfg.db_path}) + 日志目录"
                f"({el.base_log_dir}) | --source 可过滤", _Ansi.DIM))
     for i, e in enumerate(entries, 1):
-        mark = " *" if e.is_current else ""
-        detail = f"来源:{e.source_text} | turns={e.turn_count} | memories={e.memory_count}"
-        if e.title:
-            detail += f" | title={e.title}"
-        if e.conversation_id and e.conversation_id != e.session_id:
-            detail += f" | conv={e.conversation_id}"
-        if e.updated_at:
-            detail += f" | updated={e.updated_at}"
-        suffix = f"  ({detail})"
-        if e.log_dir:
-            suffix += f"  {e.log_dir}"
-        say(f"  {i:2d}. {e.session_id}{mark}{suffix}")
+        say(_color(_format_session_entry(e, i), _Ansi.DIM))
     return entries
+
+
+def _format_session_entry(e: SessionInfo, index: int, current_sid: str = "") -> str:
+    mark = " *" if e.is_current or (current_sid and e.session_id == current_sid) else ""
+    detail = f"来源:{e.source_text} | turns={e.turn_count} | memories={e.memory_count}"
+    if e.title:
+        detail += f" | title={e.title}"
+    if e.conversation_id and e.conversation_id != e.session_id:
+        detail += f" | conv={e.conversation_id}"
+    if e.updated_at:
+        detail += f" | updated={e.updated_at}"
+    suffix = f"  ({detail})"
+    if e.log_dir:
+        suffix += f"  {e.log_dir}"
+    return f"  {index:2d}. {e.session_id}{mark}{suffix}"
+
+
+def _choose_startup_session(
+    cfg: AgenticConfig,
+    args: argparse.Namespace,
+    read: Callable[[str], str],
+    say: Callable[[Any], None],
+    *,
+    uid: str,
+    input_fn_given: bool,
+) -> tuple[str, str, bool]:
+    """启动交互终端时选择续接已有 session 或新建；返回 (sid, conv, resumed)。"""
+    explicit = getattr(args, "session_id", None) or getattr(args, "resume", None)
+    explicit_conv = getattr(args, "conversation_id", None)
+    if explicit:
+        entries = discover_sessions(cfg, user_id=uid)
+        match = find_session(entries, explicit) if not explicit_conv else None
+        return explicit, explicit_conv or (match.conversation_id if match else explicit), match is not None
+    if getattr(args, "no_session_select", False):
+        sid = new_session_id()
+        return sid, sid, False
+    entries = [e for e in discover_sessions(cfg, user_id=uid) if not e.is_current]
+    if not entries:
+        sid = new_session_id()
+        return sid, sid, False
+    # 非 TTY 且无注入 read 时，避免把管道中的第一条提问当成选择
+    if not input_fn_given and not sys.stdin.isatty():
+        sid = new_session_id()
+        return sid, sid, False
+    shown = entries[:10]
+    say(_color(f"[session] 发现 {len(entries)} 个已有会话（当前 / SQLite 记忆 / 日志），"
+               "选择继续或新建：", _Ansi.CYAN))
+    for i, e in enumerate(shown, 1):
+        say(_color(_format_session_entry(e, i), _Ansi.DIM))
+    say(_color("  n / new / 直接回车 = 新建会话；也可输入 session_id 或 conversation_id", _Ansi.DIM))
+    try:
+        choice = read(_color("选择会话 [n]: ", _Ansi.GREEN)).strip()
+    except (EOFError, KeyboardInterrupt):
+        choice = ""
+    if not choice or choice.lower() in ("n", "new", "0", "none"):
+        sid = new_session_id()
+        return sid, sid, False
+    selected: SessionInfo | None = None
+    if choice.isdigit():
+        idx = int(choice)
+        if 1 <= idx <= len(shown):
+            selected = shown[idx - 1]
+        else:
+            say(_color(f"[session] 序号越界: {choice}，将新建会话", _Ansi.YELLOW))
+    else:
+        selected = find_session(entries, choice)
+        if selected is None:
+            say(_color(f"[session] 未找到会话 {choice}，将新建会话", _Ansi.YELLOW))
+    if selected is None:
+        sid = new_session_id()
+        return sid, sid, False
+    return selected.session_id, selected.conversation_id or selected.session_id, True
 
 
 def _interactive_loop(
@@ -861,9 +1065,10 @@ def _interactive_loop(
     read = input_fn or input
     say = out or print
     factory = pipe_factory or AgenticPipeline
-    sid = getattr(args, "session_id", None) or new_session_id()
-    conv = getattr(args, "conversation_id", None) or sid
     uid = getattr(args, "user_id", None) or "default"
+    sid, conv, resumed = _choose_startup_session(
+        cfg, args, read, say, uid=uid, input_fn_given=input_fn is not None
+    )
     _activate_session(cfg, sid)
     pipe: Any = None
     spinner_box: dict[str, Any] = {"current": None}
@@ -871,6 +1076,8 @@ def _interactive_loop(
 
     say(_color("您好，欢迎使用Kat Agent RAG ^_^", _Ansi.CYAN))
     say(f"session_id={sid} | conversation_id={conv} | user_id={uid} | "
+        f"session={'续接' if resumed else '新建'} | "
+        f"model={active_model_name(cfg)} | "
         f"permission_mode={cfg.permissions.mode} | langsmith={cfg.langsmith.mode} | "
         f"log_dir={get_event_logger().log_dir}")
     say(_color("Ready. 直接输入问题进行多轮咨询，输入 /help 查看命令，exit 或 /exit 退出。", _Ansi.DIM))
@@ -1003,6 +1210,41 @@ def _interactive_loop(
             continue
         if cmd == "permissions":
             _handle_permission_command(cfg, tokens, pipe, say)
+            continue
+        if cmd == "model":
+            name = next((t for t in tokens[1:] if not t.startswith("-")), None)
+            if "--json" in tokens[1:]:
+                _run_slash_command(cfg, tokens, say)
+                continue
+            if name:
+                options = load_model_options(cfg)
+                opt = find_model_option(options, name)
+                if opt is None:
+                    say(_color(f"[model] 未找到模型: {name}（输入 /model 查看可选模型）", _Ansi.YELLOW))
+                    continue
+                try:
+                    cfg.llm = build_llm_config(cfg, opt)
+                except ValueError as exc:
+                    say(_color(f"[model] {exc}", _Ansi.RED))
+                    continue
+                pipe = None  # 下次提问用新模型重建 pipeline
+                say(_color(f"[model] 已切换当前会话模型: {active_model_name(cfg)}", _Ansi.GREEN))
+            _show_models(cfg, say)
+            continue
+        if cmd == "stat":
+            argv = ["stat", *tokens[1:]]
+            if not any(t in ("--session-id", "--all") for t in tokens[1:]):
+                argv += ["--session-id", sid]
+            try:
+                st_args = _build_parser().parse_args(argv)
+            except SystemExit:
+                say(_color("[stat] 参数有误，输入 /help 查看用法", _Ansi.YELLOW))
+                continue
+            st_args._cfg_obj = cfg
+            _show_stat(
+                cfg, st_args.session_id or sid, conv, say,
+                all_sessions=st_args.all, recent=st_args.recent, json_out=st_args.json,
+            )
             continue
         if cmd == "chat":  # 兼容 "/chat 问题"，等价于直接提问
             q = line.split(maxsplit=1)[1].strip() if len(line.split(maxsplit=1)) > 1 else ""

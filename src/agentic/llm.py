@@ -20,6 +20,7 @@ from typing import Any, Iterable, Protocol
 
 from .config import LLMConfig
 from .observability import emit
+from .usage import estimate_tokens, record_llm_usage
 
 logger = logging.getLogger(__name__)
 
@@ -35,10 +36,84 @@ class ToolCall:
 class LLMResponse:
     content: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
+    # 本次调用的 token 用量（API 精确值或离线估算值），由适配层填充
+    usage: dict[str, Any] = field(default_factory=dict)
 
     @property
     def has_tool_calls(self) -> bool:
         return bool(self.tool_calls)
+
+
+def _usage_kwargs(usage: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "input_tokens": int(usage.get("input_tokens") or 0),
+        "output_tokens": int(usage.get("output_tokens") or 0),
+        "total_tokens": int(usage.get("total_tokens") or 0) or None,
+        "cache_read_tokens": int(usage.get("cache_read_tokens") or 0),
+        "cache_creation_tokens": int(usage.get("cache_creation_tokens") or 0),
+        "source": usage.get("source", "estimated"),
+    }
+
+
+def _extract_usage(ai: Any, messages: list[dict[str, Any]], resp: LLMResponse) -> dict[str, Any]:
+    """优先取 API 返回的精确 usage；缺失时按中英混合口径估算，保证每次调用都有记录。"""
+    meta = getattr(ai, "usage_metadata", None)
+    if isinstance(meta, dict) and meta.get("input_tokens") is not None and meta.get("output_tokens") is not None:
+        details = meta.get("input_token_details") or {}
+        inp = int(meta["input_tokens"] or 0)
+        out = int(meta["output_tokens"] or 0)
+        return {
+            "input_tokens": inp,
+            "output_tokens": out,
+            "total_tokens": inp + out,
+            "cache_read_tokens": int(details.get("cache_read") or 0),
+            "cache_creation_tokens": int(details.get("cache_creation") or 0),
+            "source": "api",
+        }
+    resp_meta = getattr(ai, "response_metadata", None) or {}
+    llm_output = getattr(ai, "llm_output", None) or {}
+    raw = (
+        (resp_meta.get("token_usage") if isinstance(resp_meta, dict) else None)
+        or (resp_meta.get("usage") if isinstance(resp_meta, dict) else None)
+        or (llm_output.get("token_usage") if isinstance(llm_output, dict) else None)
+    )
+    if isinstance(raw, dict):
+        inp = int(raw.get("prompt_tokens") or raw.get("input_tokens") or 0)
+        out = int(raw.get("completion_tokens") or raw.get("output_tokens") or 0)
+        if inp or out:
+            details = raw.get("prompt_tokens_details") or {}
+            return {
+                "input_tokens": inp,
+                "output_tokens": out,
+                "total_tokens": int(raw.get("total_tokens") or (inp + out)),
+                "cache_read_tokens": int(details.get("cached_tokens") or 0),
+                "cache_creation_tokens": int(details.get("cache_creation_input_tokens") or 0),
+                "source": "api",
+            }
+    return _estimated_usage(messages, resp)
+
+
+def _estimated_usage(messages: list[dict[str, Any]], resp: LLMResponse) -> dict[str, Any]:
+    parts: list[str] = []
+    for m in messages:
+        content = m.get("content", "")
+        parts.append(content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, default=str))
+        if m.get("name"):
+            parts.append(str(m["name"]))
+    out_parts = [resp.content or ""]
+    for c in resp.tool_calls:
+        out_parts.append(c.name)
+        out_parts.append(json.dumps(c.arguments, ensure_ascii=False, default=str))
+    inp = estimate_tokens("\n".join(parts))
+    out = estimate_tokens("\n".join(out_parts))
+    return {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "total_tokens": inp + out,
+        "cache_read_tokens": 0,
+        "cache_creation_tokens": 0,
+        "source": "estimated",
+    }
 
 
 class ChatModel(Protocol):
@@ -101,6 +176,7 @@ class OpenAIChatModel:
         return OpenAIChatModel(self.cfg, list(tools))
 
     def invoke(self, messages: list[dict[str, Any]]) -> LLMResponse:
+        t0 = time.perf_counter()
         llm = self._base.bind_tools(self.tools) if self.tools else self._base
         ai = llm.invoke(_to_langchain_messages(messages))
         calls = [
@@ -111,7 +187,15 @@ class OpenAIChatModel:
             )
             for c in getattr(ai, "tool_calls", []) or []
         ]
-        return LLMResponse(content=ai.content or "", tool_calls=calls)
+        resp = LLMResponse(content=ai.content or "", tool_calls=calls)
+        resp.usage = _extract_usage(ai, messages, resp)
+        record_llm_usage(
+            model=self.model_name,
+            latency_ms=(time.perf_counter() - t0) * 1000,
+            phase="main",
+            **_usage_kwargs(resp.usage),
+        )
+        return resp
 
 
 class MockChatModel:
@@ -135,6 +219,18 @@ class MockChatModel:
         return MockChatModel(self.cfg, list(tools))
 
     def invoke(self, messages: list[dict[str, Any]]) -> LLMResponse:
+        t0 = time.perf_counter()
+        resp = self._invoke(messages)
+        resp.usage = _estimated_usage(messages, resp)
+        record_llm_usage(
+            model=self.model_name,
+            latency_ms=(time.perf_counter() - t0) * 1000,
+            phase="mock",
+            **_usage_kwargs(resp.usage),
+        )
+        return resp
+
+    def _invoke(self, messages: list[dict[str, Any]]) -> LLMResponse:
         observations = [m for m in messages if m.get("role") == "tool"]
         user_text = ""
         for m in reversed(messages):

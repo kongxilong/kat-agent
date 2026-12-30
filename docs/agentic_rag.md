@@ -129,10 +129,11 @@ AGENTIC:
 
 ```bash
 .venv/bin/python -m src.agentic.cli
-.venv/bin/python -m src.agentic.cli --session-id sess_customer_01 --user-id u1 --no-spinner
+.venv/bin/python -m src.agentic.cli --resume sess_customer_01 --user-id u1 --no-spinner
+.venv/bin/python -m src.agentic.cli --session-id sess_customer_01 --no-session-select
 ```
 
-启动后显示 `session_id / conversation_id / user_id` 与 `>>> ` 提示符；**直接输入自然语言问题即进入多轮会话**（自动分配会话 ID，每轮提问生成独立 `request_id`，携带指代消解、语义缓存与分层记忆）。Agent 管道在首次提问时懒加载，模型未就绪时仍可使用 `/skills` 等命令。
+启动后先展示已有会话供选择**续接旧会话或新建**，随后显示 `session_id / conversation_id / user_id` 与 `>>> ` 提示符；**直接输入自然语言问题即进入多轮会话**（每轮提问生成独立 `request_id`，携带指代消解、语义缓存与分层记忆）。Agent 管道在首次提问时懒加载，模型未就绪时仍可使用 `/skills` 等命令。
 
 其他能力统一通过 `/cmd [参数]` 调用，参数与同名子命令完全一致：
 
@@ -140,6 +141,7 @@ AGENTIC:
 | --- | --- | --- |
 | 会话 | `/help`、`exit`、`quit`、`/exit`、`/quit` | 帮助 / 退出（`exit`/`quit` 无需斜杠） |
 | 会话 | `/sessions [--source ...]`、`/session [id]`、`/switch <id>`、`/new`、`/config` | 综合列出/切换会话、开启新会话、查看当前配置与标识 |
+| 模型与统计 | `/model [名称]`、`/stat [--all --recent N --json]` | 查看/切换当前配置的可选模型；查看当前 session 模型与 token 消耗合计 |
 | 查询 | `/chat <问题>` | 等价于直接输入问题 |
 | 查询 | `/search`、`/logs` | 直接检索、查看运行日志（`/logs` 默认只看当前会话，`--all` 汇总全部） |
 | 可观测 | `/traces` | 本地 LangSmith 兼容 Run 树（`/traces --serve` 打开本地 Web UI，默认只看当前会话） |
@@ -163,6 +165,10 @@ AGENTIC:
 >>> /new                    # 开启新会话（自动切换日志目录）
 >>> /session 2              # 按 /sessions 列表序号切回旧会话
 >>> /switch sess_customer_01  # 或按 session_id / conversation_id 直接切换
+>>> /model                  # 查看 conf.yaml 中的可选模型与当前生效模型
+>>> /model BASIC_MODEL      # 在当前会话切换到指定模型（下次提问生效）
+>>> /stat                   # 查看当前 session 的模型与 token 消耗合计
+>>> /stat --recent 5        # 附带最近 5 次模型调用明细
 >>> exit                    # 直接输入 exit / quit 退出，无需 / 前缀
 ```
 
@@ -202,6 +208,35 @@ find data/logs -maxdepth 2 -type f | sort
 ```
 
 关闭分会话目录：`AGENTIC.log_per_session: false` 或环境变量 `KAT_AGENTIC_LOG_PER_SESSION=0`。
+
+#### 启动时的会话选择
+
+进入交互终端时（未显式指定 `--session-id` / `--resume`、且不是非 TTY 管道输入），会先用综合会话目录列出最近 10 个已有会话：
+
+```
+[session] 发现 3 个已有会话（当前 / SQLite 记忆 / 日志），选择继续或新建：
+   1. sess_customer_01 *  (来源:记忆+日志 | turns=6 | memories=2 | conv=conv_order | ...)
+   2. sess_demo_02        (来源:记忆 | turns=2 | memories=1 | ...)
+   3. sess_old_log        (来源:日志 | ...)
+  n / new / 直接回车 = 新建会话；也可输入 session_id 或 conversation_id
+选择会话 [n]:
+```
+
+输入序号或 `session_id` / `conversation_id` 即续接该会话（同步恢复 `conversation_id` 与日志目录）；回车或 `n`/`new` 新建会话。脚本化运行可用 `--resume <id>` 直接续接，或 `--no-session-select` 跳过询问直接新建。
+
+#### 模型查看与 token 用量统计
+
+`/model` 列出当前配置的可选模型（`conf.yaml` 顶层 `*_MODEL` 槽位、`AGENTIC.LLM` 主模型与 `fallbacks`），并标明当前生效模型；`/model <槽位名或模型名>` 可在当前会话切换实际调用模型（`/model mock` 切回离线模型，下次提问生效）。API Key 只显示「已配置/未配置」，绝不回显。
+
+参考 Claude Code 的按会话 usage 账本设计，`usage.py` 在**每次模型调用完成后**追加一条 JSON 到 `<log_dir>/<session_id>/usage.jsonl`（关闭分会话目录时为 `<log_dir>/usage.jsonl`），包含 `session_id / conversation_id / request_id / model / input_tokens / output_tokens / total_tokens / cache_read_tokens / cache_creation_tokens / latency_ms / source`；同时发射 `llm_usage` 运行事件，可在 `/logs` 中查看。token 优先取 API 返回的精确 `usage_metadata` / `token_usage`，缺失时按中英混合口径估算并标注 `source=estimated`，因此离线 Mock 模型也可完整统计。
+
+`/stat` 按会话读取并合计这些本地记录，展示当前模型、调用次数（区分 API 精确 / 估算）、输入/输出/总 token、缓存 token、分模型明细与账本路径；`--all` 跨 session 汇总，`--recent N` 显示最近 N 次调用明细，`--json` 输出结构化数据。也可脱离交互终端调用：
+
+```bash
+.venv/bin/python -m src.agentic.cli model --json
+.venv/bin/python -m src.agentic.cli stat --json
+.venv/bin/python -m src.agentic.cli stat --all --recent 10
+```
 
 #### 工具权限与审批（对齐 Claude Code）
 
