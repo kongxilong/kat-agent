@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import socket
 import threading
@@ -122,6 +123,45 @@ def test_cli_traces_command(tmp_path, capsys):
     args.json = True
     cmd_traces(args)
     assert json.loads(capsys.readouterr().out)[0]["run_id"] == "r1"
+
+
+def test_trace_tree_annotations_and_run_lookup(tmp_path):
+    """每个 Run 具备唯一 trace_id/run_id、调用序号、毫秒级本地时间与模型/层标识。"""
+    store = LocalTraceStore(tmp_path / "traces.sqlite")
+    store.create_run("root", name="chain", run_type="chain",
+                     start_time="2026-12-30T11:50:12.649+00:00", session_id="s1", request_id="r1")
+    store.create_run("llm1", parent_run_id="root", name="ChatOpenAI", run_type="llm",
+                     start_time="2026-12-30T11:50:12.660+00:00",
+                     serialized={"id": ["langchain", "chat_models", "openai", "ChatOpenAI"],
+                                 "kwargs": {"model_name": "deepseek-flash"}},
+                     metadata={"langgraph_step": 1, "langgraph_node": "call_model"},
+                     session_id="s1", request_id="r1")
+    store.create_run("llm2", parent_run_id="root", name="deepseek-flash", run_type="llm",
+                     start_time="2026-12-30T11:50:13.943+00:00",
+                     metadata={"span_layer": "runtime"},
+                     session_id="s1", request_id="r1")
+    store.create_run("tool1", parent_run_id="root", name="create_ticket", run_type="tool",
+                     start_time="2026-12-30T11:50:15.063+00:00",
+                     session_id="s1", request_id="r1")
+
+    tree = store.get_run_tree("root")
+    assert tree["trace_id"] == "root" and tree["seq"] == 1 and tree["call_index"] == 1
+    assert re.fullmatch(r"\d{2}:\d{2}:\d{2}\.\d{3}", tree["start_local"])
+
+    kids = tree["children"]
+    assert [k["name"] for k in kids] == ["ChatOpenAI", "deepseek-flash", "create_ticket"]
+    assert [k["call_index"] for k in kids] == [1, 2, 1]
+    assert [k["seq"] for k in kids] == [2, 3, 4]
+    assert all(k["trace_id"] == "root" for k in kids)
+    assert kids[0]["model_name"] == "deepseek-flash"
+    assert kids[0]["span_layer"] == "langchain" and kids[0]["step"] == 1
+    assert kids[1]["model_name"] == "deepseek-flash" and kids[1]["span_layer"] == "runtime"
+
+    assert store.trace_by_run("tool1")[0]["run_id"] == "root"
+    assert store.trace_by_run("llm2")[0]["run_id"] == "root"
+    assert store.trace_by_run("missing") == []
+    text = "\n".join(format_tree(tree))
+    assert "trace=" in text and "run=" in text and "@" in text
 
 
 def _free_port() -> int:

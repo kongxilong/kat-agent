@@ -731,8 +731,9 @@ def cmd_traces(args: argparse.Namespace) -> None:
     print(f"[traces] mode={ls.mode} db={ls.db_path} | 共 {stats['total_runs']} 个 Run，"
           f"显示最近 {len(roots)} 个根 Run（--run-id <id> 查看调用树，--serve 打开本地 Web UI）")
     for r in roots:
-        print(f"  {r['run_id'][:12]} | {r['run_type']:8s} | {r['status']:7s} | "
-              f"{r.get('latency_ms', 0):8.1f}ms | {r['name']} | "
+        print(f"  {str(r.get('trace_id') or r['run_id'])[:8]} | {r['run_type']:8s} | "
+              f"{r['status']:7s} | {r.get('latency_ms', 0):8.1f}ms | "
+              f"@{r.get('start_local') or '-'} | {r['name']} | "
               f"session={r.get('session_id') or '-'} request={r.get('request_id') or '-'}")
 
 

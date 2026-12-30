@@ -260,9 +260,49 @@ class LocalTraceStore:
         with self._lock, self._connect() as con:
             return [self._row_to_dict(r) for r in con.execute(sql, params)]
 
+    @staticmethod
+    def _annotate_tree(
+        node: dict[str, Any], trace_id: str,
+        counters: dict[str, int] | None = None,
+        seq: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """为每个 Run 补充 trace_id / 调用序号 / 本地毫秒时间 / 模型与层标识。"""
+        counters = counters if counters is not None else {}
+        seq = seq if seq is not None else [0]
+        node["trace_id"] = trace_id
+        seq[0] += 1
+        node["seq"] = seq[0]
+        rt = str(node.get("run_type") or "")
+        counters[rt] = counters.get(rt, 0) + 1
+        node["call_index"] = counters[rt]
+        node["step"] = _extract_step(node)
+        node["model_name"] = _extract_model_name(node)
+        node["span_layer"] = _extract_span_layer(node)
+        node["start_local"] = _local_time(str(node.get("start_time") or ""))
+        node["end_local"] = _local_time(str(node.get("end_time") or ""))
+        children = node.get("children") or []
+        children.sort(key=lambda c: str(c.get("start_time") or ""))
+        for child in children:
+            LocalTraceStore._annotate_tree(child, trace_id, counters, seq)
+        return node
+
+    @staticmethod
+    def _trace_root_id(run_id: str, rows: list[dict[str, Any]]) -> str:
+        by_id = {r["run_id"]: r for r in rows}
+        cur, seen = run_id, set()
+        while cur in by_id and cur not in seen:
+            seen.add(cur)
+            parent = str(by_id[cur].get("parent_run_id") or "")
+            if not parent or parent not in by_id:
+                return cur
+            cur = parent
+        return run_id
+
     def get_run_tree(self, run_id: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as con:
-            rows = [self._row_to_dict(r) for r in con.execute("SELECT * FROM runs")]
+            rows = [self._row_to_dict(r) for r in con.execute(
+                "SELECT * FROM runs ORDER BY start_time ASC"
+            )]
         by_id = {r["run_id"]: {**r, "children": []} for r in rows}
         node = by_id.get(run_id)
         if node is None:
@@ -271,7 +311,19 @@ class LocalTraceStore:
             parent = by_id.get(r.get("parent_run_id") or "")
             if parent is not None and r["run_id"] != run_id:
                 parent["children"].append(by_id[r["run_id"]])
-        return node
+        return self._annotate_tree(node, self._trace_root_id(run_id, rows))
+
+    def trace_by_run(self, run_id: str) -> list[dict[str, Any]]:
+        """按任意 run_id 定位其所属的完整 Trace 树（用于页面点击 run/trace 追踪）。"""
+        with self._lock, self._connect() as con:
+            rows = [self._row_to_dict(r) for r in con.execute(
+                "SELECT run_id, parent_run_id FROM runs"
+            )]
+        if not any(r["run_id"] == run_id for r in rows):
+            return []
+        root = self._trace_root_id(run_id, rows)
+        tree = self.get_run_tree(root)
+        return [tree] if tree else []
 
     def root_trees(self, *, limit: int = 20, session_id: str = "",
                    request_id: str = "") -> list[dict[str, Any]]:
@@ -306,6 +358,62 @@ class LocalTraceStore:
 
 def _iso_from_ts(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _local_time(value: str) -> str:
+    """把 ISO 时间转成「本地时间 HH:MM:SS.mmm」（毫秒级），便于区分同一次请求内的调用。"""
+    if not value:
+        return ""
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone()
+        return dt.strftime("%H:%M:%S.%f")[:-3]
+    except ValueError:
+        return str(value)
+
+
+def _extract_model_name(node: dict[str, Any]) -> str:
+    """从 metadata / serialized / span 名称中提取模型名，让 LLM 调用具备区分度。"""
+    for key in ("model_name", "model", "ls_model_name"):
+        meta = node.get("metadata")
+        if isinstance(meta, dict) and meta.get(key):
+            return str(meta[key])
+    ser = node.get("serialized")
+    if isinstance(ser, dict):
+        kwargs = ser.get("kwargs")
+        if isinstance(kwargs, dict):
+            for key in ("model_name", "model", "model_id"):
+                if kwargs.get(key):
+                    return str(kwargs[key])
+    name = str(node.get("name") or "")
+    if node.get("run_type") == "llm" and name and name not in ("llm", "chat_model"):
+        return name
+    return ""
+
+
+def _extract_step(node: dict[str, Any]) -> int:
+    meta = node.get("metadata")
+    if isinstance(meta, dict) and meta.get("langgraph_step") is not None:
+        try:
+            return int(meta["langgraph_step"])
+        except (TypeError, ValueError):
+            pass
+    return 0
+
+
+def _extract_span_layer(node: dict[str, Any]) -> str:
+    """区分 runtime 显式 span（llm_span）与 LangChain 回调 span，避免误判为重复调用。"""
+    meta = node.get("metadata")
+    if isinstance(meta, dict):
+        if meta.get("span_layer"):
+            return str(meta["span_layer"])
+        if any(k.startswith("langgraph_") for k in meta):
+            return "langchain"
+    ser = node.get("serialized")
+    if isinstance(ser, dict) and ("lc" in ser or ser.get("id")):
+        return "langchain"
+    return "runtime"
 
 
 def _extract_tokens(outputs: Any) -> dict[str, int]:
@@ -344,7 +452,8 @@ class LangSmithTraceCallback(BaseCallbackHandler):
         """为非 LangChain Runnable 的自研 ChatModel 显式记录 llm Run。"""
         rid = uuid.uuid4().hex
         self._start(rid, name=name, run_type="llm", inputs=inputs,
-                    parent_run_id=self.current_chain_run_id())
+                    parent_run_id=self.current_chain_run_id(),
+                    metadata={"span_layer": "runtime"})
         span: dict[str, Any] = {"outputs": {}, "error": "", "status": "success"}
         try:
             yield span
@@ -531,55 +640,111 @@ def build_callbacks(
 _HTML = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>Kat Agentic · 本地 LangSmith Traces</title>
 <style>
-:root{--bg:#0e1117;--card:#161b22;--fg:#e6edf3;--dim:#8b949e;--line:#30363d;--accent:#58a6ff;--ok:#3fb950;--err:#f85149}
+:root{--bg:#0e1117;--card:#161b22;--fg:#e6edf3;--dim:#8b949e;--line:#30363d;--accent:#58a6ff;--ok:#3fb950;--err:#f85149;--tool:#d2a8ff;--warn:#d29922}
 body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-header{display:flex;gap:12px;align-items:center;padding:14px 20px;border-bottom:1px solid var(--line)}
-h1{font-size:15px;margin:0;color:var(--accent)}
-input{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+header{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:14px 20px;border-bottom:1px solid var(--line)}
+h1{font-size:15px;margin:0 8px 0 0;color:var(--accent)}
+input,select{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
 button{background:#238636;color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer}
-main{padding:16px 20px} .stat{color:var(--dim);margin-bottom:12px}
-.run{border:1px solid var(--line);border-radius:6px;background:var(--card);margin:6px 0;padding:8px 12px}
-.head{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+button.ghost{background:#21262d;color:var(--fg)}
+main{padding:16px 20px}
+.run{border:1px solid var(--line);border-left:3px solid var(--line);border-radius:6px;background:var(--card);margin:6px 0;padding:8px 12px}
+.run.llm{border-left-color:var(--accent)}.run.tool{border-left-color:var(--tool)}
+.run.retriever{border-left-color:var(--ok)}.run.error{border-left-color:var(--err)}
+.head{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .badge{font-size:11px;border-radius:4px;padding:1px 6px;background:#21262d;color:var(--accent)}
-.badge.tool{color:#d2a8ff}.badge.llm{color:#79c0ff}.badge.error{color:var(--err)}
-.name{font-weight:600}.dim{color:var(--dim)} .ms{color:var(--ok)}
+.badge.tool{color:var(--tool)}.badge.llm{color:#79c0ff}.badge.retriever{color:var(--ok)}.badge.error{color:var(--err)}
+.name{font-weight:600}.dim{color:var(--dim)}
+.tag{font-size:11px;color:var(--dim);background:#21262d;border-radius:4px;padding:1px 6px}
+.tag.layer{color:var(--warn)}
+.ms{color:var(--ok);font-variant-numeric:tabular-nums}
+.time{color:var(--dim);font-variant-numeric:tabular-nums}
+.tokens{color:var(--warn);font-variant-numeric:tabular-nums}
+.ids{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:4px;font-size:11px;color:var(--dim)}
+.ids a{color:var(--accent);cursor:pointer;text-decoration:none}
+.ids a:hover{text-decoration:underline}
 pre{margin:8px 0 0;padding:8px;background:#0d1117;border:1px solid var(--line);border-radius:4px;
-white-space:pre-wrap;word-break:break-all;max-height:220px;overflow:auto;color:var(--dim)}
+white-space:pre-wrap;word-break:break-all;max-height:260px;overflow:auto;color:var(--dim)}
 details{margin-top:6px} summary{cursor:pointer;color:var(--accent)}
 </style></head><body>
 <header><h1>Kat Agentic · 本地 Traces（数据不出本机）</h1>
-<input id="sid" placeholder="session_id 过滤"><input id="rid" placeholder="request_id 过滤">
-<button onclick="load()">刷新</button><span class="dim" id="stats"></span></header>
+<input id="sid" placeholder="session_id">
+<input id="rid" placeholder="request_id">
+<input id="tid" placeholder="trace / run_id">
+<select id="type"><option value="">全部类型</option><option value="llm">llm</option><option value="tool">tool</option><option value="chain">chain</option><option value="retriever">retriever</option></select>
+<select id="limit"><option value="20">最近 20</option><option value="50">最近 50</option><option value="100">最近 100</option></select>
+<button onclick="load()">刷新</button><button class="ghost" onclick="clearFilters()">清空</button>
+<span class="dim" id="stats"></span></header>
 <main id="rows"></main>
 <script>
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const shortId=(s,n=8)=>s?String(s).slice(0,n):'';
+function clearFilters(){sid.value='';rid.value='';tid.value='';type.value='';load();}
+function focusTrace(id){tid.value=id;rid.value='';load();}
+function filterTree(n,t){
+ if(!t)return n;
+ const kids=(n.children||[]).map(c=>filterTree(c,t)).filter(Boolean);
+ return (n.run_type===t||kids.length)?{...n,children:kids}:null;
+}
+function countNodes(list){return list.reduce((a,n)=>a+1+countNodes(n.children||[]),0);}
 async function load(){
- const p=new URLSearchParams({limit:'20'});
+ const p=new URLSearchParams({limit:limit.value});
  if(sid.value)p.set('session_id',sid.value);
  if(rid.value)p.set('request_id',rid.value);
+ if(tid.value)p.set('run_id',tid.value);
  const [s,r]=await Promise.all([fetch('/api/stats').then(x=>x.json()),fetch('/api/runs?'+p).then(x=>x.json())]);
- document.getElementById('stats').textContent=`总 Run ${s.total_runs} · 会话 ${s.sessions} · 库 ${s.db_path}`;
+ const shown=type.value?r.map(t=>filterTree(t,type.value)).filter(Boolean):r;
+ document.getElementById('stats').textContent=
+   `总 Run ${s.total_runs} · 会话 ${s.sessions} · 当前显示 ${countNodes(shown)} 个 Run · 库 ${s.db_path}`;
  const box=document.getElementById('rows'); box.innerHTML='';
- if(!r.length){box.innerHTML='<div class="dim">暂无追踪数据，先在终端提问一次。</div>';return;}
- for(const tree of r) box.appendChild(render(tree,0));
+ if(!shown.length){box.innerHTML='<div class="dim">暂无追踪数据，先在终端提问一次。</div>';return;}
+ for(const tree of shown) box.appendChild(render(tree,0));
 }
 function render(n,depth){
- const d=document.createElement('div'); d.className='run'; d.style.marginLeft=(depth*18)+'px';
- const cls='badge '+(n.run_type==='tool'?'tool':n.run_type==='llm'?'llm':'')+(n.status==='error'?' error':'');
+ const d=document.createElement('div');
+ d.className='run '+esc(n.run_type||'')+(n.status==='error'?' error':'');
+ d.style.marginLeft=(depth*18)+'px';
+ const cls='badge '+(n.run_type==='tool'?'tool':n.run_type==='llm'?'llm':n.run_type==='retriever'?'retriever':'')+(n.status==='error'?' error':'');
+ const label=(n.model_name&&n.model_name!==n.name)?`${esc(n.name)} · ${esc(n.model_name)}`:esc(n.name);
+ const tags=[];
+ if(n.call_index)tags.push(`<span class="tag" title="同类型第 ${n.call_index} 次调用">#${n.call_index}</span>`);
+ if(n.step)tags.push(`<span class="tag" title="LangGraph step">step ${n.step}</span>`);
+ if(n.span_layer==='runtime')tags.push('<span class="tag layer" title="runtime 显式 span，与 LangChain 回调同属一次模型调用">runtime</span>');
+ if(n.total_tokens>0)tags.push(`<span class="tokens">${n.total_tokens} tok</span>`);
+ const trace=n.trace_id||n.run_id||'';
  d.innerHTML=`<div class="head"><span class="${cls}">${esc(n.run_type)}</span>
- <span class="name">${esc(n.name)}</span>
- <span class="dim">${esc(n.latency_ms)}ms</span>
- <span class="dim">${esc(n.status)}</span>
- <span class="dim">session=${esc(n.session_id)} req=${esc(n.request_id)}</span></div>`;
+ <span class="name">${label}</span>${tags.join('')}
+ <span class="ms">${esc(n.latency_ms)}ms</span>
+ <span class="time" title="本地开始时间（毫秒级）">${esc(n.start_local||n.start_time||'')}</span>
+ <span class="dim">${esc(n.status)}</span></div>
+ <div class="ids">
+ <span title="${esc(trace)}">trace=<a onclick="focusTrace('${esc(trace)}')">${esc(shortId(trace))}</a></span>
+ <span title="${esc(n.run_id||'')}">run=<a onclick="focusTrace('${esc(n.run_id||'')}')">${esc(shortId(n.run_id))}</a></span>
+ ${n.parent_run_id?`<span title="${esc(n.parent_run_id)}">parent=${esc(shortId(n.parent_run_id))}</span>`:''}
+ <span title="同一请求内所有 Run 共享 session_id / request_id">session=${esc(shortId(n.session_id,12))} req=${esc(shortId(n.request_id,12))}</span>
+ </div>`;
  if(n.error){const e=document.createElement('div');e.style.color='var(--err)';e.textContent=n.error;d.appendChild(e);}
- const det=document.createElement('details');det.innerHTML='<summary>inputs / outputs</summary>';
- const pre=document.createElement('pre');pre.textContent='inputs: '+JSON.stringify(n.inputs,null,2)+'\\noutputs: '+JSON.stringify(n.outputs,null,2);
+ const det=document.createElement('details');det.innerHTML='<summary>inputs / outputs / 元数据</summary>';
+ const pre=document.createElement('pre');
+ pre.textContent=[
+   '开始时间: '+(n.start_time||'')+(n.start_local?'  (本地 '+n.start_local+')':''),
+   '结束时间: '+(n.end_time||'')+(n.end_local?'  (本地 '+n.end_local+')':''),
+   '耗时: '+n.latency_ms+'ms  tokens: '+(n.total_tokens||0),
+   'trace_id: '+(n.trace_id||''),
+   'run_id: '+(n.run_id||''),
+   'parent_run_id: '+(n.parent_run_id||''),
+   'session_id: '+(n.session_id||'')+'  request_id: '+(n.request_id||''),
+   'model_name: '+(n.model_name||'-')+'  span_layer: '+(n.span_layer||'-')+'  step: '+(n.step||0),
+   'inputs: '+JSON.stringify(n.inputs,null,2),
+   'outputs: '+JSON.stringify(n.outputs,null,2),
+   ...(n.metadata&&Object.keys(n.metadata).length?['metadata: '+JSON.stringify(n.metadata,null,2)]:[])
+ ].join('\\n');
  det.appendChild(pre);d.appendChild(det);
  for(const c of (n.children||[])) d.appendChild(render(c,depth+1));
  return d;
 }
-document.getElementById('sid').addEventListener('keydown',e=>{if(e.key==='Enter')load()});
-document.getElementById('rid').addEventListener('keydown',e=>{if(e.key==='Enter')load()});
+for(const id of ['sid','rid','tid']){document.getElementById(id).addEventListener('keydown',e=>{if(e.key==='Enter')load()});}
+type.addEventListener('change',load);limit.addEventListener('change',load);
 load();
 </script></body></html>"""
 
@@ -611,11 +776,15 @@ def serve_local_ui(cfg: LangSmithConfig | None = None, *, host: str = "127.0.0.1
                 if parsed.path == "/api/stats":
                     data = store.stats()
                 elif parsed.path == "/api/runs":
-                    data = store.root_trees(
-                        limit=int((qs.get("limit") or ["20"])[0]),
-                        session_id=(qs.get("session_id") or [""])[0],
-                        request_id=(qs.get("request_id") or [""])[0],
-                    )
+                    run_id = (qs.get("run_id") or [""])[0]
+                    if run_id:
+                        data = store.trace_by_run(run_id)
+                    else:
+                        data = store.root_trees(
+                            limit=int((qs.get("limit") or ["20"])[0]),
+                            session_id=(qs.get("session_id") or [""])[0],
+                            request_id=(qs.get("request_id") or [""])[0],
+                        )
                 elif parsed.path.startswith("/api/run/"):
                     data = store.get_run_tree(parsed.path.rsplit("/", 1)[-1]) or {}
                 else:
@@ -668,12 +837,34 @@ def serve_local_ui(cfg: LangSmithConfig | None = None, *, host: str = "127.0.0.1
 
 def format_tree(node: dict[str, Any], *, depth: int = 0,
                 max_chars: int = 220) -> list[str]:
-    """把 Run 树格式化为终端可读文本。"""
+    """把 Run 树格式化为终端可读文本（含唯一 run_id、trace_id 与毫秒级时间）。"""
     pad = "  " * depth
+    name = str(node.get("name") or "")
+    model = str(node.get("model_name") or "")
+    if model and model != name:
+        name = f"{name} · {model}"
+    extras = []
+    if node.get("call_index"):
+        extras.append(f"#{node['call_index']}")
+    if node.get("step"):
+        extras.append(f"step={node['step']}")
+    if node.get("span_layer") == "runtime":
+        extras.append("runtime")
     head = (f"{pad}- [{node.get('run_type', '')}/{node.get('status', '')}] "
-            f"{node.get('name', '')} {node.get('latency_ms', 0)}ms")
+            f"{name} {node.get('latency_ms', 0)}ms")
+    if node.get("start_local"):
+        head += f" @{node['start_local']}"
+    if extras:
+        head += " " + " ".join(extras)
+    ids = []
+    if node.get("trace_id") or node.get("run_id"):
+        ids.append(f"trace={str(node.get('trace_id') or node.get('run_id'))[:8]}")
+        if node.get("run_id"):
+            ids.append(f"run={str(node['run_id'])[:8]}")
     if node.get("session_id"):
-        head += f" | session={node['session_id']} request={node.get('request_id', '')}"
+        ids.append(f"session={node['session_id']} request={node.get('request_id', '')}")
+    if ids:
+        head += " | " + " ".join(ids)
     lines = [head]
     if node.get("error"):
         lines.append(f"{pad}  ERROR: {node['error']}")

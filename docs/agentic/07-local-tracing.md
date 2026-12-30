@@ -23,18 +23,32 @@ session_id / conversation_id / request_id / user_id`）写入本机 SQLite，
 
 交互终端内同样可用：`/traces`（默认按当前 `session_id` 过滤）、`/traces --serve`、
 `/traces --run-id <id>`、`/traces --json`。`--serve` 仅绑定 `127.0.0.1`，提供 Run 树瀑布视图、
-`session_id` / `request_id` 过滤与 inputs/outputs 展开，且无需外部 CDN 或联网。
+`session_id` / `request_id` / `trace·run_id` / 类型过滤与 inputs/outputs 展开，且无需外部 CDN 或联网。
+按 Ctrl+C 停止本地 Web UI 并返回终端（输入 `exit` 退出会话）。
+
+### 标识语义与调用区分度
+
+- `session_id`：同一次 CLI 会话的所有请求共享；`request_id`：同一次提问的所有 Run 共享。
+  因此同一棵 Run 树内两者的值相同是**预期行为**，它们标识「会话 / 请求」，不标识单次调用。
+- `trace_id`：根 Run 的 `run_id`，标识一次请求的完整调用树；`run_id`：每个 Run 的唯一 ID。
+  Web UI 与 `/traces` 均展示 `trace=` / `run=` 短 ID，点击页面上的 `trace=` / `run=` 可按
+  任意 Run 反查整条 Trace。
+- 每个节点额外展示：**本地毫秒级开始时间**（`@HH:MM:SS.mmm`）、耗时（ms）、
+  同类型调用序号（`#1`、`#2`…）、LangGraph `step`、模型名（如 `ChatOpenAI · deepseek-flash`）、
+  `span_layer`（`runtime` 显式 LLM Span / `langchain` 回调 Span）与 token 用量；
+  展开 `inputs / outputs / 元数据` 可见完整起止时间、完整 ID、metadata 与 token 明细。
+
+> 说明：一次模型调用可能同时产生 `runtime` 与 `langchain` 两层 LLM Span（由 `llm_span`
+> 与 LangChain `ChatOpenAI` 回调分别记录），二者时间戳与模型名一致，属于同一次调用而非重复请求。
 
 Run 树示例：
 
 ```text
-- [chain/success] chain 78.18ms | session=sess_t2 request=req_t2
-  - [chain/success] chain:call_model 19.53ms | session=sess_t2 request=req_t2
-    - [llm/success] mock 2.06ms | session=sess_t2 request=req_t2
-  - [chain/success] chain:call_tools 27.45ms | session=sess_t2 request=req_t2
-    - [tool/success] echo 11.38ms | session=sess_t2 request=req_t2
-  - [chain/success] chain:call_model 17.65ms | session=sess_t2 request=req_t2
-    - [llm/success] mock 2.15ms | session=sess_t2 request=req_t2
+- [chain/success] chain 78.18ms @19:50:12.649 #1 trace=898b9ae0 run=898b9ae0 | session=sess_t2 request=req_t2
+  - [chain/success] chain:call_model 19.53ms @19:50:12.654 #2 step=1 trace=898b9ae0 run=8b56123e | session=sess_t2 request=req_t2
+    - [llm/success] ChatOpenAI · deepseek-flash 2.06ms @19:50:12.660 #1 step=1 trace=898b9ae0 run=d229a1cc | session=sess_t2 request=req_t2
+  - [chain/success] chain:call_tools 27.45ms @19:50:15.057 #3 step=2 trace=898b9ae0 run=93ad3588 | session=sess_t2 request=req_t2
+    - [tool/success] echo 11.38ms @19:50:15.063 #1 step=2 trace=898b9ae0 run=171e0f7c | session=sess_t2 request=req_t2
 ```
 
 ## 可选：对接本机自托管 LangSmith（仍不上传云端）
