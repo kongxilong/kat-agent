@@ -869,7 +869,7 @@ def _interactive_loop(
     spinner_box: dict[str, Any] = {"current": None}
     approval = _ApprovalBridge(read, say, spinner_box)
 
-    say(_color("Kat Agentic RAG 智能客服", _Ansi.CYAN))
+    say(_color("您好，欢迎使用Kat Agent RAG ^_^", _Ansi.CYAN))
     say(f"session_id={sid} | conversation_id={conv} | user_id={uid} | "
         f"permission_mode={cfg.permissions.mode} | langsmith={cfg.langsmith.mode} | "
         f"log_dir={get_event_logger().log_dir}")
