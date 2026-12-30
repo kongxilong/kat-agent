@@ -23,6 +23,7 @@ import ipaddress
 import json
 import logging
 import os
+import signal
 import sqlite3
 import threading
 import time
@@ -629,12 +630,40 @@ def serve_local_ui(cfg: LangSmithConfig | None = None, *, host: str = "127.0.0.1
     server = ThreadingHTTPServer((host, port), Handler)
     print(f"本地 LangSmith Trace UI: http://{host}:{port}  (Ctrl+C 停止)")
     print(f"Trace SQLite: {store.db_path}")
+
+    # 宿主（如 AgentRuntime 的 InterruptController）可能接管 SIGINT 且只置位事件、
+    # 不抛出 KeyboardInterrupt；此时 serve_forever() 会忽略 Ctrl+C 而卡死。
+    # 这里临时接管 SIGINT：第一次按 Ctrl+C 优雅 shutdown，连续第二次则强制中断。
+    stop_requested = threading.Event()
+    prev_handler: Any = None
+    installed = False
+
+    def _on_sigint(signum: int, frame: Any) -> None:
+        if not stop_requested.is_set():
+            stop_requested.set()
+            # shutdown() 必须在 serve_forever() 之外的线程调用，否则死锁
+            threading.Thread(target=server.shutdown, daemon=True).start()
+            return
+        raise KeyboardInterrupt
+
+    if threading.current_thread() is threading.main_thread():
+        try:
+            prev_handler = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, _on_sigint)
+            installed = True
+        except (ValueError, OSError):  # pragma: no cover - 非主线程/受限环境
+            installed = False
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if installed:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(signal.SIGINT, prev_handler)
         server.server_close()
+        print("本地 Trace UI 已停止（输入 exit 退出会话）")
 
 
 def format_tree(node: dict[str, Any], *, depth: int = 0,

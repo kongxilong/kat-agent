@@ -721,8 +721,11 @@ class AgentRuntime:
             )
         token = set_reporter(rep)
         controller = interrupt or self.interrupt
-        if interrupt is not None:
-            controller.clear()
+        controller.clear()
+        if interrupt is None and self._owns_interrupt:
+            # 仅在 Agent 闭环执行期间接管 SIGINT，结束后恢复，避免污染
+            # REPL 的 Ctrl+C 或 /traces --serve 等阻塞命令
+            controller.install()
         try:
             messages, schemas, chosen_tools, selected_skills, top_memories, budget = self._prepare(
                 query,
@@ -787,11 +790,7 @@ class AgentRuntime:
                 "interrupted": False,
                 "context_stats": {},
             }
-            try:
-                final = graph.invoke(initial, config=config or None)
-            finally:
-                if self._owns_interrupt and interrupt is None:
-                    controller.restore()
+            final = graph.invoke(initial, config=config or None)
 
             final_messages = _to_chat_dicts(final["messages"])
             answer = ""
@@ -836,6 +835,8 @@ class AgentRuntime:
                 run_id=rep.run_id,
             )
         finally:
+            if self._owns_interrupt and interrupt is None:
+                controller.restore()
             reset_reporter(token)
 
     def stats(self) -> dict[str, Any]:

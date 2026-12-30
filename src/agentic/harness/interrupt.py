@@ -19,13 +19,19 @@ class InterruptController:
         self._event = threading.Event()
         self._installed = False
         self._prev_handler: Any = None
-        if install_signal and threading.current_thread() is threading.main_thread():
-            try:
-                self._prev_handler = signal.getsignal(signal.SIGINT)
-                signal.signal(signal.SIGINT, self._signal_handler)
-                self._installed = True
-            except (ValueError, OSError):
-                self._installed = False
+        if install_signal:
+            self.install()
+
+    def install(self) -> None:
+        """接管 SIGINT（幂等）；仅在非 Agent 执行期间恢复，避免污染宿主进程。"""
+        if self._installed or threading.current_thread() is not threading.main_thread():
+            return
+        try:
+            self._prev_handler = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, self._signal_handler)
+            self._installed = True
+        except (ValueError, OSError):
+            self._installed = False
 
     def _signal_handler(self, signum: int, frame: Any) -> None:
         self._event.set()

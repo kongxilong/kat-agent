@@ -5,6 +5,11 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import socket
+import threading
+import time
 from argparse import Namespace
 from typing import Any
 
@@ -17,7 +22,7 @@ from src.agentic.llm import LLMResponse, ToolCall
 from src.agentic.observability import make_reporter, reset_reporter, set_reporter
 from src.agentic.tracing import (
     LangSmithConfig, LangSmithTraceCallback, LocalTraceStore,
-    assert_local_endpoint, build_callbacks, format_tree,
+    assert_local_endpoint, build_callbacks, format_tree, serve_local_ui,
 )
 
 
@@ -117,3 +122,76 @@ def test_cli_traces_command(tmp_path, capsys):
     args.json = True
     cmd_traces(args)
     assert json.loads(capsys.readouterr().out)[0]["run_id"] == "r1"
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_serve_local_ui_stops_on_single_ctrl_c_when_sigint_swallowed(tmp_path):
+    """宿主接管 SIGINT 且只置位事件时，单次 Ctrl+C 仍应停止本地 Trace UI。"""
+    ctrl = InterruptController(install_signal=True)
+    try:
+        assert signal.getsignal(signal.SIGINT) == ctrl._signal_handler
+        cfg = LangSmithConfig.from_dict({"mode": "local", "db_path": str(tmp_path / "t.sqlite")})
+        port = _free_port()
+        sends = 0
+        exited = threading.Event()
+
+        def _send_ctrl_c() -> None:
+            nonlocal sends
+            for _ in range(100):
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                        break
+                except OSError:
+                    time.sleep(0.02)
+            sends += 1
+            os.kill(os.getpid(), signal.SIGINT)
+            # 防御：单次 Ctrl+C 若失效，补发一次避免测试挂死；断言会捕获该失败
+            if not exited.wait(2.0):
+                sends += 1
+                os.kill(os.getpid(), signal.SIGINT)
+
+        threading.Thread(target=_send_ctrl_c, daemon=True).start()
+        t0 = time.monotonic()
+        serve_local_ui(cfg, host="127.0.0.1", port=port)
+        exited.set()
+        assert sends == 1, "单次 Ctrl+C 应能停止本地 Trace UI"
+        assert time.monotonic() - t0 < 2.0
+        assert signal.getsignal(signal.SIGINT) == ctrl._signal_handler
+    finally:
+        ctrl.restore()
+
+
+def test_runtime_restores_sigint_after_run_and_on_error(tmp_path, monkeypatch):
+    """AgentRuntime 只在执行期间接管 SIGINT，结束后（含异常路径）恢复，避免污染后续命令。"""
+    cfg = AgenticConfig.load()
+    cfg.db_path = str(tmp_path / "agent.sqlite")
+    cfg.log_dir = str(tmp_path / "logs")
+    cfg.log_enabled = False
+    cfg.langsmith.db_path = str(tmp_path / "traces.sqlite")
+    reg = ToolRegistry(cfg)
+    reg.register("echo", "回声", lambda text: "echo:" + text)
+    before = signal.getsignal(signal.SIGINT)
+    rt = AgentRuntime(cfg, reg, ScriptedLLM(), [])
+    tok = set_reporter(make_reporter(session_id="s1", request_id="r1", user_id="u1"))
+    try:
+        res = rt.run("hi", skills=[], tool_names=["echo"])
+        assert res.answer == "done"
+        assert signal.getsignal(signal.SIGINT) == before
+        assert not rt.interrupt.is_set()
+
+        def _boom(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("prepare failed")
+
+        with monkeypatch.context() as m:
+            m.setattr(rt, "_prepare", _boom)
+            with pytest.raises(RuntimeError, match="prepare failed"):
+                rt.run("hi")
+        assert signal.getsignal(signal.SIGINT) == before
+    finally:
+        rt.interrupt.restore()
+        reset_reporter(tok)
