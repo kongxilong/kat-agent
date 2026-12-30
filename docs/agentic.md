@@ -14,7 +14,7 @@ cp conf.yaml.example conf.yaml             # 可选，按需填 LLM 与权限配
 
 首次提问会下载本地 embedding 模型（`BAAI/bge-small-zh-v1.5`）并缓存，之后离线可用。
 
-**启动时选择会话**：若本地已有历史会话，会先列出最近 10 个，输入序号或 `session_id` / `conversation_id` 续接，直接回车或输入 `n` 新建。
+**启动时选择会话**：若本地已有历史会话，按「真实交互优先 + 时间倒序」分组展示「最近 3 次会话（上次对话优先）」与「其他最近 7 次会话」；直接回车即续接上次会话（第 1 条），输入 `n` 新建，或输入序号 / `session_id` / `conversation_id` 选择任意一条。
 
 ```text
 [session] 发现 2 个已有会话（当前 / SQLite 记忆 / 日志），选择继续或新建：

@@ -4,7 +4,10 @@
 
 ## 会话目录（三来源综合）
 
-会话列表不再只看日志文件夹，而是由 `sessions.py` 的 `discover_sessions` **综合三处来源**按 `session_id` 归并（当前会话始终排第 1，其余按最近活跃时间排序）：
+会话列表不再只看日志文件夹，而是由 `sessions.py` 的 `discover_sessions` **综合三处来源**按 `session_id` 归并（当前会话始终排第 1，其余按「有 SQLite 真实交互优先 + 时间倒序」）：
+
+- **真实交互优先**：SQLite `turns` / `memories` / `tool_audit` 中有记录的会话排在纯日志会话之前，避免测试或脚本产生的仅日志目录挤掉用户上次对话。
+- **活跃时间可信度**：SQLite 会话取 `updated_at`；纯日志会话取 `agentic_events.jsonl` / `agent_io.jsonl` **最后一条记录的时间戳**（而非目录 mtime），因此目录被触碰不会虚增活跃时间；展示统一为本地时间 `YYYY-MM-DD HH:MM:SS`。
 
 | 来源 | 数据位置 | 说明 |
 | --- | --- | --- |
@@ -39,18 +42,26 @@ find data/logs -maxdepth 2 -type f | sort
 
 ## 启动时的会话选择
 
-进入交互终端时（未显式指定 `--session-id` / `--resume`、且不是非 TTY 管道输入），会先用综合会话目录列出最近 10 个已有会话：
+进入交互终端时（未显式指定 `--session-id` / `--resume`、且不是非 TTY 管道输入），会先用综合会话目录按**真实交互优先 + 时间倒序**自动筛选并分组展示最多 10 个已有会话：
+
+- **最近 3 次会话**（上次对话优先，第 1 条标注 `← 上次会话`）：自动突出上次及最近两次对话，无需自己翻找；
+- **其他最近 7 次会话**：额外可选的更早历史会话。
 
 ```
-[session] 发现 3 个已有会话（当前 / SQLite 记忆 / 日志），选择继续或新建：
-   1. sess_customer_01 *  (来源:记忆+日志 | turns=6 | memories=2 | conv=conv_order | ...)
-   2. sess_demo_02        (来源:记忆 | turns=2 | memories=1 | ...)
-   3. sess_old_log        (来源:日志 | ...)
-  n / new / 直接回车 = 新建会话；也可输入 session_id 或 conversation_id
-选择会话 [n]:
+[session] 发现 12 个已有会话（当前 / SQLite 记忆 / 日志），按最近活跃时间倒序：
+  ── 最近 3 次会话（上次对话优先）──
+   1. sess_customer_01  ← 上次会话  (来源:记忆+日志 | turns=6 | memories=2 | 最近活跃=2026-12-30 20:15:00 | ...)
+   2. sess_demo_02                 (来源:记忆 | turns=2 | memories=1 | 最近活跃=2026-12-30 19:40:00 | ...)
+   3. sess_old_log                 (来源:日志 | 最近活跃=2026-12-30 18:30:00 | ...)
+  ── 其他最近 7 次会话 ──
+   4. sess_earlier_01              (来源:记忆 | ...)
+   ...
+  10. sess_earlier_07              (来源:日志 | ...)
+  直接回车 = 续接上次会话（第 1 条）；n / new = 新建会话；也可输入序号、session_id 或 conversation_id
+选择会话 [1]:
 ```
 
-输入序号或 `session_id` / `conversation_id` 即续接该会话（同步恢复 `conversation_id` 与日志目录）；回车或 `n`/`new` 新建会话。脚本化运行可用 `--resume <id>` 直接续接，或 `--no-session-select` 跳过询问直接新建。
+直接回车默认续接上次对话（第 1 条）；输入 `n`/`new` 新建会话；输入序号（1–10）或 `session_id` / `conversation_id` 续接指定会话（同步恢复 `conversation_id` 与日志目录）。脚本化运行可用 `--resume <id>` 直接续接，或 `--no-session-select` 跳过询问直接新建。
 
 ## 会话 / 请求标识分层设计
 

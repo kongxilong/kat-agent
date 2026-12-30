@@ -34,6 +34,7 @@ class ScriptedLLM:
 def _cfg(tmp_path) -> AgenticConfig:
     c = AgenticConfig.load()
     c.db_path = str(tmp_path / "perm.sqlite")
+    c.log_dir = str(tmp_path / "logs")
     c.log_enabled = False
     c.tool_retry_backoff = 0.0
     return c

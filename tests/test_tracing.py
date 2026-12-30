@@ -79,6 +79,7 @@ def test_build_callbacks_modes(tmp_path):
 def test_runtime_records_local_run_tree(tmp_path):
     cfg = AgenticConfig.load()
     cfg.db_path = str(tmp_path / "agent.sqlite")
+    cfg.log_dir = str(tmp_path / "logs")
     cfg.log_enabled = False
     cfg.langsmith.db_path = str(tmp_path / "traces.sqlite")
     reg = ToolRegistry(cfg)

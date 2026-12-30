@@ -30,6 +30,7 @@ SAMPLE_SKILLS = Path(__file__).resolve().parents[1] / "example" / "agentic" / "s
 def cfg(tmp_path):
     c = AgenticConfig.load()
     c.db_path = str(tmp_path / "test_agentic.sqlite")
+    c.log_dir = str(tmp_path / "logs")
     c.skills_dir = str(SAMPLE_SKILLS)
     return c
 

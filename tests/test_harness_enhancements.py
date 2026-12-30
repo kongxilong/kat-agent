@@ -50,6 +50,7 @@ class ScriptedLLM:
 def _cfg(tmp_path) -> AgenticConfig:
     c = AgenticConfig.load()
     c.db_path = str(tmp_path / "harness.sqlite")
+    c.log_dir = str(tmp_path / "logs")
     c.llm.fallback_retries = 1
     c.llm.retry_backoff = 0.0
     c.tool_retry_backoff = 0.0

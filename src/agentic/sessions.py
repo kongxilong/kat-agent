@@ -9,7 +9,9 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +51,23 @@ class SessionInfo:
     def source_text(self) -> str:
         return "+".join(_SOURCE_LABELS.get(s, s) for s in self.sources) or "-"
 
+    def activity_timestamp(self) -> float:
+        """统一时间维度：优先 SQLite 更新时间，缺失时回落到日志目录 mtime。"""
+        ts = _parse_timestamp(self.updated_at)
+        return ts if ts > 0 else self.log_mtime
+
+    def activity_at(self) -> str:
+        """用于展示的最近活跃时间，统一格式化为本地时间。"""
+        ts = self.activity_timestamp()
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts > 0 else ""
+
+    @property
+    def has_real_interaction(self) -> bool:
+        """是否有 SQLite 记忆中的真实用户交互（轮次 / 长期记忆 / 工具调用）。"""
+        return "memory" in self.sources and (
+            self.turn_count > 0 or self.memory_count > 0 or self.tool_count > 0
+        )
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
@@ -70,6 +89,66 @@ def _log_dir_for(base_log_dir: Path, session_id: str) -> Path | None:
     """仅当该 session 的日志目录实际存在并返回路径，否则返回 None。"""
     path = base_log_dir / safe_session_dir(session_id)
     return path if path.is_dir() else None
+
+
+def _parse_timestamp(value: str) -> float:
+    """解析 SQLite 的 ISO / 空格格式时间为 epoch 秒；失败返回 0.0。"""
+    text = (value or "").strip()
+    if not text:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    try:
+        return dt.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return 0.0
+
+
+def _last_record_time(path: Path) -> float:
+    """从 JSONL 尾部读取最后一条记录的时间戳，避免把目录 mtime 当成活跃时间。"""
+    if not path.is_file():
+        return 0.0
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            return 0.0
+        with path.open("rb") as fh:
+            fh.seek(max(0, size - 8192))
+            tail = fh.read().decode("utf-8", errors="replace")
+        for line in reversed(tail.splitlines()):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            ts = obj.get("ts")
+            if isinstance(ts, (int, float)) and ts > 0:
+                return float(ts)
+            time_str = obj.get("time")
+            if isinstance(time_str, str) and time_str:
+                parsed = _parse_timestamp(time_str)
+                if parsed > 0:
+                    return parsed
+    except OSError:
+        return 0.0
+    return 0.0
+
+
+def _log_activity_time(path: Path) -> float:
+    """日志目录的真实活跃时间：事件/IO 记录时间 > 日志文件 mtime > 目录 mtime。"""
+    for name in ("agentic_events.jsonl", "agent_io.jsonl"):
+        ts = _last_record_time(path / name)
+        if ts > 0:
+            return ts
+    for name in ("agentic_events.jsonl", "agent_io.jsonl", "agentic.log", "usage.jsonl"):
+        f = path / name
+        if f.is_file():
+            return f.stat().st_mtime
+    return path.stat().st_mtime if path.exists() else 0.0
 
 
 def discover_sessions(
@@ -155,7 +234,7 @@ def discover_sessions(
     # 3) 按 session 分文件夹的运行日志（兼容只有日志、没有记忆的会话）
     for dir_name in el.list_sessions():
         path = base_log_dir / dir_name
-        mtime = path.stat().st_mtime if path.exists() else 0.0
+        mtime = _log_activity_time(path)
         info = by_dir.get(dir_name)
         if info is not None:
             info.add_source("log")
@@ -170,16 +249,34 @@ def discover_sessions(
                 log_mtime=mtime,
             ))
 
-    def sort_key(e: SessionInfo) -> tuple[int, str, float, str]:
-        # 有 SQLite 更新时间的优先，其次按日志目录修改时间兜底
-        has_ts = 1 if e.updated_at else 0
-        return (has_ts, e.updated_at, e.log_mtime, e.session_id)
-
     entries = list(by_key.values())
     current = [e for e in entries if e.is_current]
     others = [e for e in entries if not e.is_current]
-    others.sort(key=sort_key, reverse=True)
+    others.sort(key=_session_sort_key, reverse=True)
     return current + others
+
+
+def _session_sort_key(e: SessionInfo) -> tuple[int, float, str]:
+    """真实交互优先，其次按时间倒序；无用户交互的纯日志会话不会挤掉上次对话。"""
+    return (1 if e.has_real_interaction else 0, e.activity_timestamp(), e.session_id)
+
+
+def recent_session_groups(
+    entries: list[SessionInfo],
+    *,
+    recent: int = 3,
+    extra: int = 7,
+) -> tuple[list[SessionInfo], list[SessionInfo]]:
+    """按真实交互优先 + 时间倒序拆分「最近 N 次会话」与「其他最近 M 次会话」。
+
+    用于启动交互终端时优先突出上次对话的会话，同时保留更多历史会话可选。
+    """
+    others = sorted(
+        (e for e in entries if not e.is_current),
+        key=_session_sort_key,
+        reverse=True,
+    )
+    return others[:recent], others[recent:recent + extra]
 
 
 def find_session(entries: list[SessionInfo], key: str) -> SessionInfo | None:

@@ -38,7 +38,7 @@ from .observability import (
 )
 from .permissions import ApprovalResult
 from .pipeline import AgenticPipeline
-from .sessions import SessionInfo, discover_sessions, find_session
+from .sessions import SessionInfo, discover_sessions, find_session, recent_session_groups
 from .storage import LocalStore, TABLE_DOCS
 from .tracing import LocalTraceStore, format_tree, serve_local_ui
 from .usage import load_all_usage, load_session_usage, summarize_usage, usage_path
@@ -1008,19 +1008,26 @@ def _list_sessions(
     return entries
 
 
-def _format_session_entry(e: SessionInfo, index: int, current_sid: str = "") -> str:
+def _format_session_entry(
+    e: SessionInfo,
+    index: int,
+    current_sid: str = "",
+    *,
+    tag: str = "",
+) -> str:
     mark = " *" if e.is_current or (current_sid and e.session_id == current_sid) else ""
     detail = f"来源:{e.source_text} | turns={e.turn_count} | memories={e.memory_count}"
     if e.title:
         detail += f" | title={e.title}"
     if e.conversation_id and e.conversation_id != e.session_id:
         detail += f" | conv={e.conversation_id}"
-    if e.updated_at:
-        detail += f" | updated={e.updated_at}"
+    active_at = e.activity_at()
+    if active_at:
+        detail += f" | 最近活跃={active_at}"
     suffix = f"  ({detail})"
     if e.log_dir:
         suffix += f"  {e.log_dir}"
-    return f"  {index:2d}. {e.session_id}{mark}{suffix}"
+    return f"  {index:2d}. {e.session_id}{mark}{tag}{suffix}"
 
 
 def _choose_startup_session(
@@ -1050,17 +1057,32 @@ def _choose_startup_session(
     if not input_fn_given and not sys.stdin.isatty():
         sid = new_session_id()
         return sid, sid, False
-    shown = entries[:10]
+    recent, extra = recent_session_groups(entries, recent=3, extra=7)
+    shown = recent + extra
     say(_color(f"[session] 发现 {len(entries)} 个已有会话（当前 / SQLite 记忆 / 日志），"
-               "选择继续或新建：", _Ansi.CYAN))
-    for i, e in enumerate(shown, 1):
-        say(_color(_format_session_entry(e, i), _Ansi.DIM))
-    say(_color("  n / new / 直接回车 = 新建会话；也可输入 session_id 或 conversation_id", _Ansi.DIM))
+               "按真实交互优先 + 时间倒序：", _Ansi.CYAN))
+    if recent:
+        say(_color(f"  ── 最近 {len(recent)} 次会话（上次对话优先）──", _Ansi.CYAN))
+        for i, e in enumerate(recent, 1):
+            tag = "  ← 上次会话" if i == 1 else ""
+            say(_color(_format_session_entry(e, i, tag=tag), _Ansi.DIM))
+    if extra:
+        say(_color(f"  ── 其他最近 {len(extra)} 次会话 ──", _Ansi.DIM))
+        for i, e in enumerate(extra, len(recent) + 1):
+            say(_color(_format_session_entry(e, i), _Ansi.DIM))
+    say(_color("  直接回车 = 续接上次会话（第 1 条）；n / new = 新建会话；"
+               "也可输入序号、session_id 或 conversation_id", _Ansi.DIM))
     try:
-        choice = read(_color("选择会话 [n]: ", _Ansi.GREEN)).strip()
+        choice = read(_color("选择会话 [1]: ", _Ansi.GREEN)).strip()
     except (EOFError, KeyboardInterrupt):
         choice = ""
-    if not choice or choice.lower() in ("n", "new", "0", "none"):
+    if not choice:
+        if shown:
+            selected = shown[0]
+            return selected.session_id, selected.conversation_id or selected.session_id, True
+        sid = new_session_id()
+        return sid, sid, False
+    if choice.lower() in ("n", "new", "0", "none"):
         sid = new_session_id()
         return sid, sid, False
     selected: SessionInfo | None = None
