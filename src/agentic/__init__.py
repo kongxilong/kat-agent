@@ -18,6 +18,7 @@ from .retrieval import (
     chunk_text, create_reranker, tokenize_for_fts,
 )
 from .router import IntentRouter, QueryRewriter, SemanticCache
+from .sessions import SessionInfo, discover_sessions, find_session
 from .tracing import (
     LangSmithConfig, LangSmithTraceCallback, LocalTraceStore, build_callbacks,
 )
@@ -32,6 +33,7 @@ __all__ = [
     "HybridStore", "LocalEmbedder", "chunk_text", "tokenize_for_fts",
     "CrossEncoderReranker", "HeuristicReranker", "create_reranker",
     "AgentEvent", "EventLogger", "EventReporter", "configure_logging",
+    "SessionInfo", "discover_sessions", "find_session",
     "BUILTIN_MODES", "ApprovalResult", "PermissionConfig", "PermissionManager", "PermissionMode",
     "LangSmithConfig", "LangSmithTraceCallback", "LocalTraceStore", "build_callbacks",
 ]

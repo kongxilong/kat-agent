@@ -29,15 +29,14 @@ from .observability import (
     EventReporter,
     configure_logging,
     get_event_logger,
-    get_session_logger,
     new_request_id,
     new_session_id,
-    safe_session_dir,
     set_session_context,
     set_session_logger,
 )
 from .permissions import ApprovalResult
 from .pipeline import AgenticPipeline
+from .sessions import SessionInfo, discover_sessions, find_session
 from .storage import LocalStore, TABLE_DOCS
 from .tracing import LocalTraceStore, format_tree, serve_local_ui
 
@@ -169,6 +168,15 @@ def _build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-cache", action="store_true", help="pipeline 模式关闭语义缓存")
     s.add_argument("--save", default=None, help="保存评测报告 JSON 到指定路径")
     _add_session_arg(s, "--session-id", "评测会话 ID（不填自动生成）")
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("sessions", help="综合当前会话、SQLite 记忆与日志目录列出会话")
+    _add_db_arg(s)
+    _add_session_arg(s, "--session-id", "当前会话 ID（不填则只列记忆与日志中的会话）")
+    _add_session_arg(s, "--conversation-id", "当前业务会话 ID")
+    s.add_argument("--user-id", default=None, help="按用户过滤 SQLite 记忆会话")
+    s.add_argument("--source", choices=["all", "current", "memory", "log"], default="all",
+                   help="会话来源过滤（默认 all）")
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("logs", help="查看 Agent 结构化运行日志")
@@ -463,6 +471,41 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
         print(f"  提示: {report.notice}")
 
 
+def _filter_sessions(
+    entries: list[SessionInfo], source: str = "all"
+) -> list[SessionInfo]:
+    if source == "all":
+        return list(entries)
+    return [e for e in entries if source in e.sources]
+
+
+def cmd_sessions(args: argparse.Namespace) -> None:
+    cfg = _cfg(args)
+    entries = discover_sessions(
+        cfg,
+        current_session_id=getattr(args, "session_id", None) or "",
+        current_conversation_id=getattr(args, "conversation_id", None) or "",
+        user_id=getattr(args, "user_id", None),
+    )
+    entries = _filter_sessions(entries, getattr(args, "source", "all"))
+    if args.json:
+        print(json.dumps([e.as_dict() for e in entries], ensure_ascii=False, indent=2))
+        return
+    print(f"[sessions] 当前会话 + SQLite 记忆 + 日志目录 | db={cfg.db_path} | "
+          f"log_dir={get_event_logger().base_log_dir}")
+    for i, e in enumerate(entries, 1):
+        mark = " *" if e.is_current else ""
+        detail = f"来源:{e.source_text} | turns={e.turn_count} | memories={e.memory_count}"
+        if e.title:
+            detail += f" | title={e.title}"
+        if e.updated_at:
+            detail += f" | updated={e.updated_at}"
+        suffix = f"  ({detail})"
+        if e.log_dir:
+            suffix += f"  {e.log_dir}"
+        print(f"  {i:2d}. {e.session_id}{mark}{suffix}")
+
+
 def cmd_logs(args: argparse.Namespace) -> None:
     cfg = _cfg(args)
     el = get_event_logger()
@@ -529,16 +572,17 @@ COMMANDS: dict[str, Callable[[argparse.Namespace], None]] = {
     "ingest": cmd_ingest, "chat": cmd_chat,
     "maintain": cmd_maintain, "skills": cmd_skills, "tables": cmd_tables,
     "stats": cmd_stats, "demo": cmd_demo, "search": cmd_search,
-    "benchmark": cmd_benchmark, "evaluate": cmd_evaluate, "logs": cmd_logs,
-    "traces": cmd_traces,
+    "benchmark": cmd_benchmark, "evaluate": cmd_evaluate,
+    "sessions": cmd_sessions, "logs": cmd_logs, "traces": cmd_traces,
 }
 
 _INTERACTIVE_HELP = """\
 命令（/cmd，参数与同名子命令一致，输入 /help 查看本帮助）：
   会话   /help              显示帮助
          exit, quit, /exit, /quit   退出（无需斜杠）
-         /sessions          列出已有会话与日志目录
-         /session [id]      查看或切换会话（支持列表序号，续接该 conversation）
+         /sessions [--source all|current|memory|log]
+                            综合列出当前会话 + SQLite 记忆会话 + 日志目录
+         /session [id]      查看或切换会话（支持列表序号 / session_id / conversation_id）
          /switch <id>       /session <id> 的别名
          /new               开启全新会话
          /config            查看当前配置与会话标识
@@ -763,21 +807,44 @@ def _activate_session(cfg: AgenticConfig, session_id: str) -> None:
 
 
 def _list_sessions(
-    current_sid: str, say: Callable[[Any], None]
-) -> list[str]:
-    """列出日志根目录下已有会话，返回可用于切换的目录名列表。"""
+    cfg: AgenticConfig,
+    current_sid: str,
+    say: Callable[[Any], None],
+    *,
+    current_conv: str = "",
+    user_id: str | None = None,
+    source: str = "all",
+) -> list[SessionInfo]:
+    """综合当前会话、SQLite 记忆与日志目录列出会话，返回可用于切换的条目。"""
+    entries = _filter_sessions(
+        discover_sessions(
+            cfg,
+            current_session_id=current_sid,
+            current_conversation_id=current_conv,
+            user_id=user_id,
+        ),
+        source,
+    )
     el = get_event_logger()
-    sessions = el.list_sessions()
-    current_dir = safe_session_dir(current_sid)
-    if current_dir not in sessions:
-        sessions.insert(0, current_dir)
-    if not sessions:
-        say(_color("[sessions] 暂无历史会话日志", _Ansi.DIM))
+    if not entries:
+        say(_color("[sessions] 暂无会话（当前会话 / SQLite 记忆 / 日志目录均为空）", _Ansi.DIM))
         return []
-    for i, name in enumerate(sessions, 1):
-        mark = " *" if name == current_dir else ""
-        say(f"  {i:2d}. {name}{mark}  ({el.base_log_dir / name})")
-    return sessions
+    say(_color(f"[sessions] 会话来源: 当前 + SQLite 记忆({cfg.db_path}) + 日志目录"
+               f"({el.base_log_dir}) | --source 可过滤", _Ansi.DIM))
+    for i, e in enumerate(entries, 1):
+        mark = " *" if e.is_current else ""
+        detail = f"来源:{e.source_text} | turns={e.turn_count} | memories={e.memory_count}"
+        if e.title:
+            detail += f" | title={e.title}"
+        if e.conversation_id and e.conversation_id != e.session_id:
+            detail += f" | conv={e.conversation_id}"
+        if e.updated_at:
+            detail += f" | updated={e.updated_at}"
+        suffix = f"  ({detail})"
+        if e.log_dir:
+            suffix += f"  {e.log_dir}"
+        say(f"  {i:2d}. {e.session_id}{mark}{suffix}")
+    return entries
 
 
 def _interactive_loop(
@@ -859,7 +926,18 @@ def _interactive_loop(
             _print_interactive_help(say)
             continue
         if cmd == "sessions":
-            _list_sessions(sid, say)
+            if "--json" in tokens[1:]:
+                _run_slash_command(cfg, tokens, say)
+                continue
+            source = "all"
+            if "--source" in tokens:
+                idx = tokens.index("--source")
+                if idx + 1 < len(tokens):
+                    source = tokens[idx + 1].lower()
+            if source not in ("all", "current", "memory", "log"):
+                say(_color("用法: /sessions [--source all|current|memory|log]", _Ansi.YELLOW))
+                continue
+            _list_sessions(cfg, sid, say, current_conv=conv, user_id=uid, source=source)
             continue
         if cmd == "new":
             sid = new_session_id()
@@ -869,26 +947,42 @@ def _interactive_loop(
                        f"log_dir={get_event_logger().log_dir}", _Ansi.YELLOW))
             continue
         if cmd in ("session", "switch"):
+            entries = discover_sessions(
+                cfg, current_session_id=sid, current_conversation_id=conv, user_id=uid
+            )
             if len(tokens) > 1:
                 target = tokens[1]
+                selected: SessionInfo | None = None
                 if target.isdigit():
-                    sessions = _list_sessions(sid, say)
+                    visible = _list_sessions(cfg, sid, say, current_conv=conv, user_id=uid)
                     idx = int(target)
-                    if not (1 <= idx <= len(sessions)):
+                    if not (1 <= idx <= len(visible)):
                         say(_color(f"[session] 序号越界: {target}", _Ansi.RED))
                         continue
-                    target = sessions[idx - 1]
-                sid = target
-                conv = sid
+                    selected = visible[idx - 1]
+                else:
+                    selected = find_session(entries, target)
+                if selected is not None:
+                    sid = selected.session_id
+                    conv = selected.conversation_id or sid
+                    detail = (f" [记忆: turns={selected.turn_count}, "
+                              f"memories={selected.memory_count}]"
+                              if "memory" in selected.sources else "")
+                else:
+                    # 全新 ID：兼容直接切换到尚未落库/写日志的会话
+                    sid = target
+                    conv = target
+                    detail = ""
                 _activate_session(cfg, sid)
                 say(_color(f"[resume session] session_id={sid} | conversation_id={conv} | "
-                           f"log_dir={get_event_logger().log_dir}", _Ansi.YELLOW))
+                           f"log_dir={get_event_logger().log_dir}{detail}", _Ansi.YELLOW))
             elif cmd == "session":
                 say(f"[session] session_id={sid} | conversation_id={conv} | "
                     f"log_dir={get_event_logger().log_dir}")
-                _list_sessions(sid, say)
+                _list_sessions(cfg, sid, say, current_conv=conv, user_id=uid)
             else:
-                say(_color("用法: /switch <session_id 或 /sessions 序号>", _Ansi.YELLOW))
+                say(_color("用法: /switch <session_id / conversation_id / /sessions 序号>",
+                           _Ansi.YELLOW))
             continue
         if cmd == "config":
             say(json.dumps({

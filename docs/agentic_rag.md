@@ -139,7 +139,7 @@ AGENTIC:
 | 分类 | 命令 | 说明 |
 | --- | --- | --- |
 | 会话 | `/help`、`exit`、`quit`、`/exit`、`/quit` | 帮助 / 退出（`exit`/`quit` 无需斜杠） |
-| 会话 | `/sessions`、`/session [id]`、`/switch <id>`、`/new`、`/config` | 列出/切换会话、开启新会话、查看当前配置与标识 |
+| 会话 | `/sessions [--source ...]`、`/session [id]`、`/switch <id>`、`/new`、`/config` | 综合列出/切换会话、开启新会话、查看当前配置与标识 |
 | 查询 | `/chat <问题>` | 等价于直接输入问题 |
 | 查询 | `/search`、`/logs` | 直接检索、查看运行日志（`/logs` 默认只看当前会话，`--all` 汇总全部） |
 | 可观测 | `/traces` | 本地 LangSmith 兼容 Run 树（`/traces --serve` 打开本地 Web UI，默认只看当前会话） |
@@ -158,16 +158,34 @@ AGENTIC:
 >>> /logs --all --limit 10  # 汇总所有会话日志
 >>> /traces                 # 查看本会话的本地 Run 调用树
 >>> /traces --serve         # 启动本地 Web UI（http://127.0.0.1:1985）
->>> /sessions               # 列出已有会话与日志目录
+>>> /sessions               # 综合列出：当前会话 + SQLite 记忆会话 + 日志目录
+>>> /sessions --source memory  # 只看 SQLite 记忆中已有轮次/长期记忆的会话
 >>> /new                    # 开启新会话（自动切换日志目录）
 >>> /session 2              # 按 /sessions 列表序号切回旧会话
->>> /switch sess_customer_01  # 或按 session_id 直接切换
+>>> /switch sess_customer_01  # 或按 session_id / conversation_id 直接切换
 >>> exit                    # 直接输入 exit / quit 退出，无需 / 前缀
 ```
 
-#### 会话切换与按 session 分目录日志
+#### 会话目录、切换与按 session 分目录日志
 
-默认 `AGENTIC.log_per_session: true`，每个 session 的日志单独存放在 `<log_dir>/<session_id>/agentic.log` 与 `agentic_events.jsonl`（目录名自动做安全净化，避免路径穿越）。启动终端或 `/new`、`/session <id>`、`/switch <id>` 切换会话时，全局日志器同步切到该会话目录，后续提问的事件只写入对应目录；`conversation_id` 随之切换，从而续接该会话的历史记忆与多轮上下文。
+会话列表不再只看日志文件夹，而是由 `sessions.py` 的 `discover_sessions` **综合三处来源**按 `session_id` 归并（当前会话始终排第 1，其余按最近活跃时间排序）：
+
+| 来源 | 数据位置 | 说明 |
+| --- | --- | --- |
+| 当前会话 | CLI 进程中的 `session_id` / `conversation_id` | 即使尚未提问落库或写日志也可见 |
+| SQLite 记忆 | `conversations` / `turns` / `memories` / `tool_audit`（`LocalStore.list_sessions()`） | 统计轮次数、长期记忆数、工具调用数，并还原 `conversation_id` 与标题 |
+| 运行日志 | `<log_dir>/<session_id>/` | 兼容日志被清理但记忆仍在、或只有日志没有记忆的会话 |
+
+`/sessions` 每条记录展示来源标签、轮次/记忆数、业务会话 `conversation_id` 与日志目录；`--source all|current|memory|log` 可过滤。脚本化查询用 `sessions` 子命令（支持 `--json`、`--source`、`--user-id`）：
+
+```bash
+.venv/bin/python -m src.agentic.cli sessions --json
+.venv/bin/python -m src.agentic.cli sessions --source memory
+```
+
+`/session <id>` 与 `/switch <id>` 支持 `/sessions` 列表序号、`session_id`、`conversation_id` 或唯一前缀；切换时会同步恢复该会话的 `conversation_id`（当业务对话与进程会话分离时也能正确续接历史记忆），并把全局日志器切到对应目录。若目标 ID 不在目录中，则按全新会话处理。
+
+默认 `AGENTIC.log_per_session: true`，每个 session 的日志单独存放在 `<log_dir>/<session_id>/agentic.log` 与 `agentic_events.jsonl`（目录名自动做安全净化，避免路径穿越）。启动终端或 `/new`、`/session <id>`、`/switch <id>` 切换会话时，全局日志器同步切到该会话目录，后续提问的事件只写入对应目录。
 
 ```bash
 # 查看日志目录结构
@@ -477,7 +495,7 @@ print(res.interrupted, res.context_stats)  # {'summarized': ..., 'tokens': ..., 
 | `run_id` | Agent 运行时一次 LangGraph 闭环 | `EventReporter` 创建时默认取 `request_id` | Harness 执行与 checkpointer `thread_id`；默认与 `request_id` 1:1，同请求内多次运行可显式分离而共享 `request_id` |
 
 - **概念关系**：`conversation_id` 与 `session_id` 语义不同（业务记忆 vs 进程会话），但 CLI 默认 1:1；`run_id` 与 `request_id` 语义不同（Agent 执行 vs 用户请求），默认 1:1。
-- **CLI 交互**：`repl` 启动打印 `session_id` 与当前日志目录（`/sessions` 列出会话、`/session <id>` 或 `/switch <id>` 切换续接、`/new` 开启新会话；直接输入 `exit`/`quit` 或 `/exit`/`/quit` 退出）；每轮回答打印 `request=req_...`。
+- **CLI 交互**：`repl` 启动打印 `session_id` 与当前日志目录（`/sessions` 综合当前会话 + SQLite 记忆 + 日志目录列出会话，`/session <id>` 或 `/switch <id>` 切换续接，同时还原 `conversation_id`；`/new` 开启新会话；直接输入 `exit`/`quit` 或 `/exit`/`/quit` 退出）；每轮回答打印 `request=req_...`。
 - **关联方式**：`logs --session-id <sid>` 看一次会话所有请求，`logs --request-id <rid>` 看单次请求完整执行轨迹；`store.get_turns_by_request(rid)` / `store.get_tool_audit_by_request(rid)` 可把日志与数据库轮次、工具审计对齐。旧库打开时自动补 `session_id` / `request_id` 列与索引。
 - **RAGAS 与过程评测**（`evaluation/`，详见 `docs/evaluation.md`）：`evaluate` 子命令支持 `MRR@K / Recall@K / nDCG@K / Precision@K / Hit@K / MAP@K` 过程指标与 RAGAS 结果指标；未配置真实 LLM 时自动降级为离线启发式近似并明确标注。
 

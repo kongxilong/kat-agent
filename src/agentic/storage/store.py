@@ -249,6 +249,114 @@ class LocalStore(LockedMethodsMixin):
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def list_sessions(self, user_id: str | None = None) -> list[dict[str, Any]]:
+        """汇总 SQLite 记忆库中的会话（conversations / turns / memories / tool_audit）。
+
+        以 ``session_id`` 为主键，通过 ``conversation_id`` 关联业务会话与长期记忆；
+        缺 session_id 的历史轮次用 conversation_id 兜底，按最近活跃时间倒序返回。
+        每条记录含 session_id、conversation_id、title、user_id、turn_count、
+        memory_count、tool_count、created_at、updated_at。
+        """
+        sessions: dict[str, dict[str, Any]] = {}
+        by_conv: dict[str, dict[str, Any]] = {}
+
+        def entry(sid: str, conv: str = "") -> dict[str, Any]:
+            key = sid or conv
+            if key not in sessions:
+                sessions[key] = {
+                    "session_id": key,
+                    "conversation_id": conv or key,
+                    "title": "",
+                    "user_id": "",
+                    "turn_count": 0,
+                    "memory_count": 0,
+                    "tool_count": 0,
+                    "created_at": "",
+                    "updated_at": "",
+                }
+            item = sessions[key]
+            if conv and item["conversation_id"] in ("", item["session_id"]):
+                item["conversation_id"] = conv
+            by_conv.setdefault(item["conversation_id"], item)
+            return item
+
+        allowed_convs: set[str] | None = None
+        if user_id:
+            allowed_convs = {
+                r[0] for r in self.conn.execute(
+                    "SELECT id FROM conversations WHERE user_id = ?", (user_id,)
+                )
+            } | {
+                r[0] for r in self.conn.execute(
+                    "SELECT DISTINCT conversation_id FROM memories WHERE user_id = ?", (user_id,)
+                )
+            }
+            if not allowed_convs:
+                return []
+
+        # 1) 轮次流水：最直接的 session_id <-> conversation_id 映射与轮次统计
+        for r in self.conn.execute(
+            """SELECT session_id, conversation_id, COUNT(*) AS cnt,
+                      MIN(created_at) AS created_at, MAX(created_at) AS updated_at
+               FROM turns GROUP BY session_id, conversation_id"""
+        ):
+            conv = r["conversation_id"] or ""
+            if allowed_convs is not None and conv not in allowed_convs:
+                continue
+            sid = r["session_id"] or conv
+            if not sid:
+                continue
+            item = entry(sid, conv)
+            item["turn_count"] += int(r["cnt"])
+            created = r["created_at"] or ""
+            if created and (not item["created_at"] or created < item["created_at"]):
+                item["created_at"] = created
+            item["updated_at"] = max(item["updated_at"], r["updated_at"] or "")
+
+        # 2) 会话主表：补标题、用户与更新时间（含尚无轮次的空会话）
+        for r in self.conn.execute("SELECT * FROM conversations"):
+            if allowed_convs is not None and r["id"] not in allowed_convs:
+                continue
+            item = by_conv.get(r["id"]) or entry(r["id"], r["id"])
+            item["title"] = r["title"] or ""
+            item["user_id"] = r["user_id"] or ""
+            item["created_at"] = r["created_at"] or item["created_at"]
+            item["updated_at"] = max(item["updated_at"], r["updated_at"] or "")
+
+        # 3) 长期记忆：统计每个 conversation_id 的记忆条数，独立记忆也纳入
+        for r in self.conn.execute(
+            """SELECT conversation_id, user_id, COUNT(*) AS cnt, MAX(created_at) AS updated_at
+               FROM memories GROUP BY conversation_id, user_id"""
+        ):
+            conv = r["conversation_id"] or ""
+            if not conv or (allowed_convs is not None and conv not in allowed_convs):
+                continue
+            item = by_conv.get(conv) or entry(conv, conv)
+            item["memory_count"] += int(r["cnt"])
+            item["user_id"] = item["user_id"] or (r["user_id"] or "")
+            item["updated_at"] = max(item["updated_at"], r["updated_at"] or "")
+
+        # 4) 工具审计：补齐有工具调用但未落轮次的 session
+        for r in self.conn.execute(
+            """SELECT session_id, conversation_id, COUNT(*) AS cnt, MAX(created_at) AS updated_at
+               FROM tool_audit WHERE session_id != '' GROUP BY session_id, conversation_id"""
+        ):
+            sid = r["session_id"]
+            conv = r["conversation_id"] or ""
+            if allowed_convs is not None and conv and conv not in allowed_convs:
+                continue
+            item = entry(sid, conv)
+            item["tool_count"] += int(r["cnt"])
+            if conv:
+                item["conversation_id"] = conv
+            item["updated_at"] = max(item["updated_at"], r["updated_at"] or "")
+
+        return sorted(
+            sessions.values(),
+            key=lambda x: (x["updated_at"], x["created_at"], x["session_id"]),
+            reverse=True,
+        )
+
     # ---------- MySQL mock：知识文档与切片 ----------
     def upsert_document(
         self,
