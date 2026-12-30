@@ -9,7 +9,7 @@
 
 检索相关表（documents / chunks / chunks_fts / chunks_vec）直接复用
 ..retrieval.store.ddl()，作为全项目唯一的检索底座；本文件只维护业务表。
-每张表的字段与用途见 TABLE_DOCS，docs/agentic_rag.md 会直接引用。
+每张表的字段与用途见 TABLE_DOCS，docs/agentic_rag/02-storage-schema.md 会直接引用。
 """
 
 from __future__ import annotations

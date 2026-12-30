@@ -9,6 +9,8 @@ KAT_AGENTIC_BASE_URL / KAT_AGENTIC_API_KEY / KAT_AGENTIC_MODEL；
 
 LLM 容错与上下文窗口：
   AGENTIC.LLM.max_retries / retry_backoff 控制主备模型循环重试；
+  AGENTIC.LLM.fallback_model 为单个备用模型（字符串模型名或含 base_url/api_key/model 的字典），
+  AGENTIC.fallback_model 为其顶层别名；
   AGENTIC.LLM.fallbacks 为备用模型列表（每项可带 base_url/api_key/model）；
   AGENTIC.token_window 为默认 token 窗口，model_token_windows 可按模型覆盖；
   AGENTIC.context_* 控制 tool 输出预览、历史截断与历史摘要；
@@ -77,6 +79,17 @@ def _env_json(name: str, default: Any) -> Any:
         return default
 
 
+def _env_json_or_str(name: str, default: Any) -> Any:
+    """环境变量可为 JSON（字典/列表）或裸字符串（如模型名）。"""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+
+
 @dataclass
 class LLMConfig:
     # 可插拔 LLM：填好 base_url/api_key/model 即启用真实 ChatOpenAI；留空则离线 Mock
@@ -90,6 +103,8 @@ class LLMConfig:
     # 主备模型 fallback：总尝试次数（主模型 + backup 循环）与退避基数
     fallback_retries: int = 3
     retry_backoff: float = 0.5
+    # 单个备用模型：字符串模型名（复用主模型 base_url/api_key），或含 model/base_url/api_key 的字典
+    fallback_model: str | dict[str, Any] = ""
     fallbacks: list[dict[str, Any]] = field(default_factory=list)
     # 该模型的 token 窗口（0 表示回落到 AgenticConfig.token_window）
     token_window: int = 0
@@ -98,17 +113,51 @@ class LLMConfig:
     def enabled(self) -> bool:
         return bool(self.base_url and self.model)
 
-    def candidates(self) -> list["LLMConfig"]:
-        """返回主模型 + backup 模型的有序尝试列表。"""
-        out = [self]
+    @property
+    def fallback_model_name(self) -> str:
+        """fallback_model 的模型名（未配置时为空字符串）。"""
+        if isinstance(self.fallback_model, dict):
+            return str(self.fallback_model.get("model") or "").strip()
+        return str(self.fallback_model or "").strip()
+
+    def fallback_specs(self) -> list[dict[str, Any]]:
+        """返回有序备用模型规格：fallback_model 优先，其次 fallbacks 列表。"""
+        specs: list[dict[str, Any]] = []
+        if isinstance(self.fallback_model, dict):
+            spec = dict(self.fallback_model)
+        elif self.fallback_model_name:
+            spec = {"model": self.fallback_model_name}
+        else:
+            spec = {}
+        if str(spec.get("model") or "").strip():
+            specs.append(spec)
         for item in self.fallbacks or []:
-            if not isinstance(item, dict):
+            if isinstance(item, dict) and str(item.get("model") or "").strip():
+                specs.append(dict(item))
+        return specs
+
+    def with_fallback_model(self, model: str | dict[str, Any]) -> "LLMConfig":
+        """返回附加了指定备用模型的新 LLMConfig，不修改原对象。"""
+        from dataclasses import replace
+
+        return replace(self, fallback_model=model)
+
+    def candidates(self) -> list["LLMConfig"]:
+        """返回主模型 + backup 模型的有序尝试列表（按 base_url/model 去重）。"""
+        out = [self]
+        seen = {(self.base_url, self.model)}
+        for item in self.fallback_specs():
+            base = str(item.get("base_url") or self.base_url)
+            model = str(item.get("model") or "").strip()
+            key = (base, model)
+            if key in seen:
                 continue
+            seen.add(key)
             out.append(
                 LLMConfig(
-                    base_url=str(item.get("base_url") or self.base_url),
+                    base_url=base,
                     api_key=str(item.get("api_key") or self.api_key),
-                    model=str(item.get("model") or ""),
+                    model=model,
                     temperature=float(item.get("temperature", self.temperature)),
                     max_tokens=int(item.get("max_tokens", self.max_tokens)),
                     timeout=float(item.get("timeout", self.timeout)),
@@ -174,10 +223,19 @@ class AgenticConfig:
     log_preview_chars: int = 500
     spinner: bool = True
 
+    # 备用模型顶层别名（与 AGENTIC.LLM.fallback_model 同步）
+    fallback_model: str | dict[str, Any] = ""
+
     llm: LLMConfig = field(default_factory=LLMConfig)
     permissions: PermissionConfig = field(default_factory=PermissionConfig)
     langsmith: LangSmithConfig = field(default_factory=LangSmithConfig)
     raw: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.fallback_model and not self.llm.fallback_model:
+            self.llm.fallback_model = self.fallback_model
+        elif not self.fallback_model and self.llm.fallback_model:
+            self.fallback_model = self.llm.fallback_model
 
     def token_window_for(self, model_name: str = "") -> int:
         """按模型名解析 token 窗口：模型级配置 > LLM 级 > 全局默认。"""
@@ -199,6 +257,30 @@ class AgenticConfig:
         fallbacks = _env_json("KAT_AGENTIC_LLM_FALLBACKS", llm_raw.get("fallbacks", []))
         if not isinstance(fallbacks, list):
             fallbacks = []
+        fallback_model = _env_json_or_str(
+            "KAT_AGENTIC_LLM_FALLBACK_MODEL",
+            llm_raw.get("fallback_model", section.get("fallback_model", "")),
+        )
+        fb_base = os.environ.get("KAT_AGENTIC_LLM_FALLBACK_BASE_URL", "")
+        fb_key = os.environ.get("KAT_AGENTIC_LLM_FALLBACK_API_KEY", "")
+        if isinstance(fallback_model, dict):
+            fb_spec = dict(fallback_model)
+            if fb_base:
+                fb_spec["base_url"] = fb_base
+            if fb_key:
+                fb_spec["api_key"] = fb_key
+            fallback_model = fb_spec
+        elif isinstance(fallback_model, str) and fallback_model.strip():
+            fb_default_base = llm_raw.get("fallback_base_url", "")
+            fb_default_key = llm_raw.get("fallback_api_key", "")
+            if fb_base or fb_key or fb_default_base or fb_default_key:
+                fallback_model = {
+                    "model": fallback_model.strip(),
+                    "base_url": fb_base or fb_default_base,
+                    "api_key": fb_key or fb_default_key,
+                }
+        else:
+            fallback_model = ""
         llm = LLMConfig(
             base_url=os.environ.get("KAT_AGENTIC_BASE_URL", llm_raw.get("base_url", "")),
             api_key=os.environ.get("KAT_AGENTIC_API_KEY", llm_raw.get("api_key", "")),
@@ -213,6 +295,7 @@ class AgenticConfig:
             retry_backoff=_env_float(
                 "KAT_AGENTIC_LLM_RETRY_BACKOFF", llm_raw.get("retry_backoff", 0.5)
             ),
+            fallback_model=fallback_model,
             fallbacks=fallbacks,
             token_window=_env_int("KAT_AGENTIC_LLM_TOKEN_WINDOW", llm_raw.get("token_window", 0)),
         )
@@ -281,6 +364,7 @@ class AgenticConfig:
             log_console=_env_bool("KAT_AGENTIC_LOG_CONSOLE", section.get("log_console", False)),
             log_preview_chars=_env_int("KAT_AGENTIC_LOG_PREVIEW_CHARS", section.get("log_preview_chars", 500)),
             spinner=_env_bool("KAT_AGENTIC_SPINNER", section.get("spinner", True)),
+            fallback_model=fallback_model,
             llm=llm,
             permissions=PermissionConfig.from_dict(section.get("permissions") or {}),
             langsmith=LangSmithConfig.from_dict(section.get("langsmith") or {}),

@@ -3,7 +3,8 @@
 """当前配置的可选模型清单与会话级模型切换。
 
 模型来源包含 ``conf.yaml`` 顶层的 ``*_MODEL`` 槽位（BASIC_MODEL / EVAL_MODEL 等）、
-``AGENTIC.LLM`` 主模型及其 ``fallbacks``；未配置真实模型时默认离线 MockChatModel。
+``AGENTIC.LLM`` 主模型及其 ``fallback_model`` / ``fallbacks``；
+未配置真实模型时默认离线 MockChatModel。
 """
 
 from __future__ import annotations
@@ -93,21 +94,23 @@ def load_model_options(
         source="conf.yaml / KAT_AGENTIC_*",
         note="" if active else "base_url 或 model 未配置，当前未启用",
     ))
-    for idx, item in enumerate(llm.fallbacks or []):
-        if not isinstance(item, dict):
-            continue
+    for idx, item in enumerate(llm.fallback_specs()):
         model = str(item.get("model") or "").strip()
         base = str(item.get("base_url") or llm.base_url).strip()
         if not model:
             continue
+        is_single = idx == 0 and bool(llm.fallback_model_name)
         add(ModelOption(
-            slot=f"AGENTIC.LLM.fallbacks[{idx}]", model=model, base_url=base,
+            slot="AGENTIC.LLM.fallback_model" if is_single
+                 else f"AGENTIC.LLM.fallbacks[{idx - (1 if is_single else 0)}]",
+            model=model, base_url=base,
             api_key_set=bool(str(item.get("api_key") or llm.api_key).strip()),
             api_key=str(item.get("api_key") or llm.api_key).strip(),
             token_limit=int(item.get("token_window") or cfg.token_window_for(model)),
             temperature=float(item.get("temperature", llm.temperature)),
             enabled=bool(base and model), role="fallback",
-            source="conf.yaml / KAT_AGENTIC_LLM_FALLBACKS",
+            source="conf.yaml / KAT_AGENTIC_LLM_FALLBACK_MODEL" if is_single
+                   else "conf.yaml / KAT_AGENTIC_LLM_FALLBACKS",
         ))
 
     add(ModelOption(
@@ -146,5 +149,7 @@ def build_llm_config(cfg: AgenticConfig, option: ModelOption) -> LLMConfig:
         max_retries=cfg.llm.max_retries,
         fallback_retries=cfg.llm.fallback_retries,
         retry_backoff=cfg.llm.retry_backoff,
+        fallback_model=cfg.llm.fallback_model,
+        fallbacks=cfg.llm.fallbacks,
         token_window=option.token_limit,
     )

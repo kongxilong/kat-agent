@@ -415,6 +415,51 @@ class FallbackChatModel:
         ) from last_exc
 
 
+def build_single_chat_model(cfg: LLMConfig) -> ChatModel:
+    """按单个 LLMConfig 构造 ChatModel（不做主备包装）。"""
+    if cfg.enabled:
+        return OpenAIChatModel(cfg)
+    return MockChatModel(cfg)
+
+
+def fallback_chat_model(
+    primary_cfg: LLMConfig, spec: str | dict[str, Any]
+) -> ChatModel:
+    """从 ``fallback_model`` 规格（模型名字符串或配置字典）构造备用 ChatModel。
+
+    - 字符串模型名：继承主模型的 base_url / api_key；
+    - 字典：可覆盖 base_url / api_key / temperature / max_tokens / timeout 等；
+    - ``mock``：返回离线 MockChatModel。
+    """
+    if isinstance(spec, str):
+        spec_dict: dict[str, Any] = {"model": spec.strip()}
+    elif isinstance(spec, dict):
+        spec_dict = dict(spec)
+    else:
+        raise TypeError("fallback_model 需为模型名字符串或配置字典")
+
+    model = str(spec_dict.get("model") or "").strip()
+    if model == "mock":
+        return MockChatModel(primary_cfg)
+    if not model:
+        raise ValueError("fallback_model 缺少 model")
+    base = str(spec_dict.get("base_url") or primary_cfg.base_url)
+    if not base:
+        raise ValueError(f"fallback_model {model} 缺少 base_url")
+    cfg = LLMConfig(
+        base_url=base,
+        api_key=str(spec_dict.get("api_key") or primary_cfg.api_key),
+        model=model,
+        temperature=float(spec_dict.get("temperature", primary_cfg.temperature)),
+        max_tokens=int(spec_dict.get("max_tokens", primary_cfg.max_tokens)),
+        timeout=float(spec_dict.get("timeout", primary_cfg.timeout)),
+        max_retries=int(spec_dict.get("max_retries", primary_cfg.max_retries)),
+        retry_backoff=primary_cfg.retry_backoff,
+        token_window=int(spec_dict.get("token_window", 0)),
+    )
+    return build_single_chat_model(cfg)
+
+
 def create_chat_model(
     cfg: LLMConfig,
     *,
@@ -425,7 +470,7 @@ def create_chat_model(
     if not candidates:
         logger.info("AGENTIC.LLM 未配置，使用离线 MockChatModel")
         return MockChatModel(cfg)
-    models: list[ChatModel] = [OpenAIChatModel(c) for c in candidates]
+    models: list[ChatModel] = [build_single_chat_model(c) for c in candidates]
     retries = max_retries if max_retries is not None else cfg.fallback_retries
     delay = backoff if backoff is not None else cfg.retry_backoff
     if len(models) > 1 or retries > 1:

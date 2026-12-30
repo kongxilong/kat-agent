@@ -93,7 +93,22 @@ AGENTIC:
     tags: []
     allow_cloud: false                # 默认禁止上传云端
   # 配置真实 OpenAI 兼容模型后，evaluate --quality ragas 会启用 RAGAS LLM 评判
+  # 主模型限流/失败时自动切换到备用模型（fallback_model 简写 + fallbacks 列表可同时使用）
   # LLM:
   #   base_url: https://api.deepseek.com
   #   api_key: sk-xxx
   #   model: deepseek-chat
+  #   fallback_model: qwen-plus        # 简写：字符串模型名，继承主模型 base_url/api_key
+  #   # 或字典形式，可覆盖端点与密钥：
+  #   # fallback_model:
+  #   #   model: qwen-plus
+  #   #   base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+  #   #   api_key: sk-yyy
+  #   fallback_retries: 3              # 主备模型循环尝试总次数
+  #   retry_backoff: 0.5               # 指数退避基数（秒）
+  #   fallbacks:                       # 更多备用模型列表（fallback_model 优先）
+  #     - model: gpt-4o-mini
+  #       base_url: https://api.openai.com/v1
+  #       api_key: sk-zzz
+  # 也可在 AGENTIC 顶层直接写 fallback_model（与 AGENTIC.LLM.fallback_model 等价）
+  # fallback_model: qwen-plus

@@ -1,0 +1,67 @@
+# 01 · 架构与模块
+
+> 系列文档：[返回使用主文档](../agentic_rag.md)
+
+面向内部知识答疑与智能客服场景，从 0 到 1 搭建的通用 Agentic RAG 平台。全部代码在 `src/agentic/`，**新增独立包，不改动旧的 `cli/`、`src/core/`、`src/agents/`**。
+
+平台具备两种用法：
+
+1. **Agentic RAG 客服**：启用意图路由、语义缓存、多轮改写、分层记忆、知识检索与 CRAG，通过 `AgenticPipeline` 一条链跑通；
+2. **通用 Agent**：只用 `AgentRuntime` + 任意 SKILL.md + 注册的本地/MCP Tools，跑与客服无关的任务（不自动生成 tool，不做周期性 tool 校验增强）。
+
+## 模块清单
+
+| 模块 | 文件 | 职责 | 对应项目责任 |
+|---|---|---|---|
+| 配置 | `config.py` | 读取 `conf.yaml` 的 `AGENTIC` 段与环境变量，LLM 可插拔 | — |
+| LLM 适配 | `llm.py` | `ChatModel` 协议；配了真实模型走 ChatOpenAI + `fallback_model`/`fallbacks` 主备切换，否则离线 `MockChatModel` | 2 |
+| 模型清单与用量 | `models.py` / `usage.py` | 可选模型汇总、会话级切换；按次记录 token 消耗的本地账本 | 2 |
+| 存储底座 | `storage/` | 单 SQLite 分表模拟 Redis + MySQL，内嵌 FTS5/vec0 | 1/2/3/4 |
+| 意图路由 | `router/` | 规则 + 精准/向量语义缓存 + 小模型分类；多轮改写 | 1 |
+| Agent Harness | `harness/` | LangGraph StateGraph ReAct 闭环、Top-K 动态加载、Tool 注册与重试、权限校验 | 2 |
+| 记忆系统 | `memory/` | 短期会话 + 长期记忆、艾宾浩斯保鲜、离线整理、上下文预算 | 3 |
+| 知识链路 | `knowledge/` / `retrieval/` | 离线 Dump、混合检索、RRF、Small-to-Big、CRAG | 3/4 |
+| 可观测 | `observability.py` / `tracing.py` / `sessions.py` | 分会话日志与事件流、本地 LangSmith Run 树、综合会话目录 | — |
+
+## 请求链路（客服模式）
+
+```
+用户问题
+  -> 意图路由（规则 / 精准缓存 / 向量语义缓存 / 小模型分类）
+       ├─ chitchat -> 轻量寒暄应答
+       ├─ handoff  -> 创建人工工单
+       └─ qa
+            ├─ 命中语义缓存 -> 直接返回答案
+            └─ 多轮改写 -> 分层记忆+上下文预算 -> 通用 ReAct Harness
+                 -> 动态加载 Top-K Skills/Tools/Memory
+                 -> knowledge_search / crag_reflect / query_order ...
+                 -> 写回会话、长期记忆、语义缓存
+```
+
+## 四大责任的实现要点
+
+### 1. 意图路由与多轮改写（`router/`）
+
+- 成本递增：规则匹配 → `cache_kv` 精准缓存 → `cache_vec` 向量语义缓存 → 小模型分类（`llm.enabled` 时启用）。
+- 三类分流：`chitchat`（寒暄）、`handoff`（投诉/转人工，自动建工单）、`qa`（复杂问答）。
+- 改写：指代补全、同义词替换、Step-forward；真实 LLM 下做语义改写，离线走规则。
+
+### 2. Agent Harness 与 Runtime（`harness/`）
+
+- 基于 **LangGraph `StateGraph`** 实现 ReAct 闭环：`START → call_model → (should_continue) → call_tools → (after_tools) → call_model / wrap_up → END`，默认最多 `max_steps=8` 轮；`HarnessState` 用 `add_messages` reducer 累积消息。
+- LLM 主备 fallback + 重试次数；调用前/每轮调用后 token 窗口检测、tool 输出预览、历史截断与早期轮次摘要。
+- `ToolRegistry` 经 `StructuredTool` 适配为 `ParallelToolNode`（并发执行、按 LLM 输出顺序组装 ToolMessage），保留参数校验、超时与指数退避重试、`tool_audit`；本地 Tool 与 MCP Tool 统一契约。
+- 执行前权限校验（`permissions.py`）：模式 + allow/ask/deny 规则 + CLI 审批闭环，不重跑。
+- 动态 Top-K 筛选 Memory / Skills / Tools；每轮 LLM 调用后检测 Ctrl+C 终止信号；支持 `checkpointer` + `thread_id` 状态持久化与 `build_graph()` 原生调用。
+
+### 3. 记忆系统与上下文管理（`memory/`）
+
+- 短期记忆 = `turns` 表最近 N 轮；长期记忆 = `memories` 表。
+- 艾宾浩斯：`R = (1 + t/S)^-1`，复习提升稳定性 `S`；`maintain` 定期衰减、淘汰低可提取度/超期记忆并清理过期缓存。
+- 上下文预算递进：遗忘低重要度记忆 → 截断历史 → 摘要被丢弃轮次；CRAG 由 `crag_reflect` 工具提供知识评估与改写再检索。
+
+### 4. 检索链路与知识保鲜（`retrieval/` + `knowledge/`）
+
+- 全部检索能力内聚在 `src/agentic/retrieval/`：离线拆分（`chunk_text`）、中文分词（`tokenize_for_fts`）、向量化（`LocalEmbedder`）、存储与 FTS5/vec0 索引（`HybridStore`）、在线 BM25+向量召回与 RRF 粗排（`search_candidates`）、模型精排（`reranker.py`）。
+- 离线 Dump（`knowledge/offline.py`）：`check_permission` 权限校验 → 父/子分层切片 → HyDE 增强（可选）→ `incremental`（按 `content_hash` 跳过未变）或 `full`（删除消失文档），任务记 `ingest_jobs`。
+- 在线融合（`knowledge/online.py`）：底座 `search_candidates()` 完成双路召回与 RRF → 权限过滤 → Cross-Encoder 模型精排（`KAT_AGENTIC_RERANK_ENABLED` 开关，`KAT_AGENTIC_RERANK_MODEL` 切模型，离线自动降级 `HeuristicReranker`）→ 去重 → Small-to-Big 用父块扩召回。

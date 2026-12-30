@@ -1,0 +1,36 @@
+# 02 · 存储底座与表结构
+
+> 系列文档：[返回使用主文档](../agentic_rag.md)
+
+默认路径 `data/agentic.sqlite`，由 `storage/schema.py` 的 `ddl()` 一次建好。一个文件内按前缀/职责模拟两套系统，同时内嵌 FTS5 与 sqlite-vec 虚拟表。
+
+## Redis mock（`cache_*`，带 TTL）
+
+| 表名 | 字段 | 用途 |
+|---|---|---|
+| `cache_kv` | `cache_key(PK), value, expires_at, created_at` | **精准缓存**：归一化 query 的 hash → 已生成答案；命中直接返回，免调 Agent |
+| `cache_vec` | `id(PK), embedding float[512]` | **向量语义缓存索引**：存 query 向量，vec0 余弦 KNN |
+| `cache_vec_meta` | `id(PK), query, query_hash, answer, hits_json, expires_at, created_at` | 与 `cache_vec.id` 对齐；相似度 ≥ 阈值（默认 0.92）且未过期时复用答案 |
+
+## MySQL mock（业务表）
+
+| 表名 | 字段 | 用途 |
+|---|---|---|
+| `conversations` | `id(PK), user_id, title, status, created_at, updated_at` | 会话主表，一次多轮对话的唯一标识 |
+| `turns` | `id(PK), conversation_id, session_id, request_id, role, content, intent, rewritten_query, cache_hit, latency_ms, meta_json, created_at` | 每轮输入/回答、所属会话/请求 ID、意图分类、改写结果、缓存命中与耗时 |
+| `documents` | `doc_id(PK), title, source, owner_dept, acl_json, lang, content_hash, status, version, created_at, updated_at` | 知识文档台账与权限；`content_hash` 用于分钟级增量判重 |
+| `chunks` | `chunk_id(PK), doc_id, seq, text, level, parent_chunk_id, fts_tokens, meta_json` | 分层切片正文：`level=0` 父块 / `level=1` 子块，Small-to-Big 靠 `parent_chunk_id`。**由 `retrieval.HybridStore` 定义** |
+| `chunks_fts` | `chunk_id UNINDEXED, doc_id UNINDEXED, fts_tokens` (FTS5) | BM25 关键词召回，与 `chunks.fts_tokens` 同一分词口径。**复用底座** |
+| `chunks_vec` | `chunk_id TEXT PRIMARY KEY, embedding float[512]` (vec0) | 切片向量的余弦 KNN 召回。**复用底座** |
+| `ingest_jobs` | `job_id(PK), mode, status, docs_added, docs_updated, docs_deleted, error, started_at, finished_at` | 离线入库任务记录（T+1 全量 / 分钟级增量） |
+| `memories` | `memory_id(PK), user_id, conversation_id, content, kind, importance, stability, difficulty, elapsed_days, last_review_at, next_review_at, repetition, retrievability, source, meta_json, created_at` | 长期记忆与艾宾浩斯保鲜字段 |
+| `maintenance_log` | `id(PK), action, affected, details_json, created_at` | 离线整理（衰减、遗忘淘汰、缓存清理）日志 |
+| `tool_audit` | `id(PK), session_id, conversation_id, request_id, tool_name, arguments_json, result_summary, success, retries, latency_ms, created_at` | 每次工具调用的会话/请求 ID、参数、重试次数与耗时审计 |
+
+> **检索能力全部内聚在 `src/agentic/retrieval/`**（原独立 `src/retrieval/` 已移除）：`documents / chunks / chunks_fts / chunks_vec` 四张表的 DDL 由 `retrieval/store.py` 的 `ddl()` 统一定义（`storage/schema.py` 直接拼接复用），BM25 + 向量召回 + RRF 融合由 `HybridStore.search_candidates()` 唯一实现，模型精排由 `retrieval/reranker.py` 提供。`LocalStore` 持有共享同一 SQLite 连接的 `HybridStore`（`store.hybrid`），`HybridRetriever` 只叠加权限过滤、模型精排、去重、Small-to-Big 等业务增强。
+
+运行 `python -m src.agentic.cli tables` 可在终端打印上述逐表说明；`TABLE_DOCS` 字典是单一事实来源。
+
+## 替换真实 Redis / MySQL
+
+`LocalStore` 封装了全部读写；把 `cache_*` 相关方法换成真实 Redis 客户端、把业务表方法换成 SQLAlchemy/MySQL 即可，上层模块无需改动。

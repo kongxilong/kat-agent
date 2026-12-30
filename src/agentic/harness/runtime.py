@@ -44,8 +44,15 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES, RemoveMessage, add_mess
 from langgraph.prebuilt import ToolNode
 from langgraph.prebuilt.tool_node import get_config_list
 
-from ..config import AgenticConfig
-from ..llm import ChatModel, FallbackChatModel, LLMResponse, create_chat_model
+from ..config import AgenticConfig, LLMConfig
+from ..llm import (
+    ChatModel,
+    FallbackChatModel,
+    LLMResponse,
+    build_single_chat_model,
+    create_chat_model,
+    fallback_chat_model,
+)
 from ..observability import (
     EventReporter,
     configure_logging,
@@ -217,6 +224,7 @@ class AgentRuntime:
         checkpointer: Any = None,
         *,
         backup_llms: list[ChatModel] | None = None,
+        fallback_model: ChatModel | LLMConfig | str | dict[str, Any] | None = None,
         context_manager: ContextManager | None = None,
         interrupt: InterruptController | None = None,
         permissions: PermissionManager | PermissionConfig | None = None,
@@ -226,14 +234,35 @@ class AgentRuntime:
             configure_logging(self.cfg)
         self.registry = registry or ToolRegistry(self.cfg)
         primary = llm or create_chat_model(self.cfg.llm)
-        if backup_llms:
+
+        explicit_fallback: ChatModel | None = None
+        if fallback_model is not None:
+            if isinstance(fallback_model, LLMConfig):
+                explicit_fallback = build_single_chat_model(fallback_model)
+            elif hasattr(fallback_model, "invoke") and hasattr(fallback_model, "bind_tools"):
+                explicit_fallback = fallback_model  # type: ignore[assignment]
+            else:
+                explicit_fallback = fallback_chat_model(self.cfg.llm, fallback_model)
+
+        backups: list[ChatModel] = []
+        if explicit_fallback is not None:
+            backups.append(explicit_fallback)
+        backups.extend(backup_llms or [])
+        if backups:
             self.llm = FallbackChatModel(
-                [primary] + list(backup_llms),
+                [primary] + backups,
                 max_retries=self.cfg.llm.fallback_retries,
                 backoff=self.cfg.llm.retry_backoff,
             )
         else:
             self.llm = primary
+
+        if explicit_fallback is not None:
+            self.fallback_model: ChatModel | None = explicit_fallback
+        elif isinstance(primary, FallbackChatModel) and len(primary.candidates) > 1:
+            self.fallback_model = primary.candidates[1]
+        else:
+            self.fallback_model = None
         self.skills = skills if skills is not None else []
         self.checkpointer = checkpointer
         self.context = context_manager or ContextManager(self.cfg, summarizer=self.llm)
@@ -256,6 +285,11 @@ class AgentRuntime:
     @property
     def model_name(self) -> str:
         return str(getattr(self.llm, "model_name", "") or "")
+
+    @property
+    def fallback_model_name(self) -> str:
+        """当前生效的备用模型名；未配置时为空字符串。"""
+        return str(getattr(self.fallback_model, "model_name", "") or "")
 
     def build_prompt(
         self,
