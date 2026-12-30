@@ -10,8 +10,8 @@ KAT_AGENTIC_BASE_URL / KAT_AGENTIC_API_KEY / KAT_AGENTIC_MODEL；
 LLM 容错与上下文窗口：
   AGENTIC.LLM.max_retries / retry_backoff 控制主备模型循环重试；
   AGENTIC.LLM.fallback_model 为单个备用模型（字符串模型名或含 base_url/api_key/model 的字典），
-  AGENTIC.fallback_model 为其顶层别名；
-  AGENTIC.LLM.fallbacks 为备用模型列表（每项可带 base_url/api_key/model）；
+  AGENTIC.FALLBACK_LLM 为其顶层别名；
+  AGENTIC.LLM.FALLBACK_LLMS 为备用模型列表（每项可带 base_url/api_key/model）；
   AGENTIC.token_window 为默认 token 窗口，model_token_windows 可按模型覆盖；
   AGENTIC.context_* 控制 tool 输出预览、历史截断与历史摘要；
   AGENTIC.tool_parallel / tool_timeout 控制并发工具调用与超时；
@@ -254,12 +254,12 @@ class AgenticConfig:
             section = {}
 
         llm_raw = section.get("LLM", {}) or {}
-        fallbacks = _env_json("KAT_AGENTIC_LLM_FALLBACKS", llm_raw.get("fallbacks", []))
+        fallbacks = _env_json("KAT_AGENTIC_LLM_FALLBACKS", llm_raw.get("FALLBACK_LLMS", []))
         if not isinstance(fallbacks, list):
             fallbacks = []
         fallback_model = _env_json_or_str(
             "KAT_AGENTIC_LLM_FALLBACK_MODEL",
-            llm_raw.get("fallback_model", section.get("fallback_model", "")),
+            llm_raw.get("FALLBACK_LLM", section.get("FALLBACK_LLM", {})),
         )
         fb_base = os.environ.get("KAT_AGENTIC_LLM_FALLBACK_BASE_URL", "")
         fb_key = os.environ.get("KAT_AGENTIC_LLM_FALLBACK_API_KEY", "")
@@ -280,7 +280,7 @@ class AgenticConfig:
                     "api_key": fb_key or fb_default_key,
                 }
         else:
-            fallback_model = ""
+            fallback_model = {}
         llm = LLMConfig(
             base_url=os.environ.get("KAT_AGENTIC_BASE_URL", llm_raw.get("base_url", "")),
             api_key=os.environ.get("KAT_AGENTIC_API_KEY", llm_raw.get("api_key", "")),
