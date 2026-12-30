@@ -123,7 +123,42 @@ AGENTIC:
 
 未配置 `LLM` 时自动使用离线 `MockChatModel`，可无密钥跑通全链路与 demo。完整参数及对应环境变量（`KAT_AGENTIC_*`）见 `src/agentic/config.py`。
 
-### 3.2 命令行
+### 3.2 交互终端与命令行
+
+**默认入口：不带任何子命令直接进入多轮会话终端**（交互体验对齐 `cli/cli.py`）：
+
+```bash
+.venv/bin/python -m src.agentic.cli
+.venv/bin/python -m src.agentic.cli --session-id sess_customer_01 --user-id u1 --no-spinner
+```
+
+启动后显示 `session_id / conversation_id / user_id` 与 `>>> ` 提示符；**直接输入自然语言问题即进入多轮会话**（自动分配会话 ID，每轮提问生成独立 `request_id`，携带指代消解、语义缓存与分层记忆）。Agent 管道在首次提问时懒加载，模型未就绪时仍可使用 `/skills` 等命令。
+
+其他能力统一通过 `/cmd [参数]` 调用，参数与同名子命令完全一致：
+
+| 分类 | 命令 | 说明 |
+| --- | --- | --- |
+| 会话 | `/help`、`/exit`、`/quit` | 帮助 / 退出 |
+| 会话 | `/session [id]`、`/new`、`/config` | 查看或切换会话、开启新会话、查看当前配置与标识 |
+| 查询 | `/chat <问题>` | 等价于直接输入问题 |
+| 查询 | `/search`、`/logs` | 直接检索、查看运行日志（`/logs` 默认只看当前会话） |
+| 运维 | `/skills`、`/tables`、`/stats` | skills / 表结构 / 库统计 |
+| 运维 | `/ingest`、`/maintain`、`/demo` | 知识入库、记忆整理、端到端演示 |
+| 评测 | `/benchmark`、`/evaluate` | BEIR 基准、RAG 评测 |
+
+示例：
+
+```
+>>> 年假怎么申请？
+>>> 那要提前几天提交？
+>>> /skills
+>>> /search "报销流程" --top-k 3 --no-rerank
+>>> /logs --name llm_start --limit 5
+>>> /new
+>>> /exit
+```
+
+原有子命令仍保留，供脚本化 / 自动化调用（`repl` 与默认入口等价）：
 
 ```bash
 # 一键演示：入库 + 闲聊/问答/多轮改写/缓存命中/转人工/订单查询
@@ -289,7 +324,7 @@ print(res.interrupted, res.context_stats)  # {'summarized': ..., 'tokens': ..., 
 ### 4.6 终端 Spinner、运行日志与评测
 
 - **Spinner**（`harness/spinner.py`）：对齐原 CLI 的 `_Spinner`（`| / - \` 动画、TTY 检测、终端宽度截断、清行），改为线程驱动以适配同步 CLI，支持 `with Spinner(...) / async with` 与 `update(message)`；`spinner.on_event` 可直接订阅运行事件，在 `chat / repl / ingest / demo / search / maintain / benchmark / evaluate` 中按阶段动态更新文案。配置 `AGENTIC.spinner` 或 `KAT_AGENTIC_SPINNER=0` / `--no-spinner` 关闭。
-- **运行日志**（`observability.py`）：一次运行内通过 ContextVar 传递 `EventReporter`，在 query 接收、意图路由、语义缓存、记忆加载、LLM 执行/失败/fallback、工具批次与单次调用（含重试/超时）、token 窗口压缩（工具预览/轮次截断/历史摘要）、检索、CRAG 自反思、中断与最终结果等关键位置统一发射事件。写入 `data/logs/agentic.log`（可读滚动日志）与 `data/logs/agentic_events.jsonl`（结构化 JSONL，每行一带 `session_id/conversation_id/request_id/run_id/step/ts/data`）；`log_*` 配置项与 `--log-level / --log-dir / --log-json / --log-console / --no-log` 控制输出，`logs` 子命令支持按 `--session-id / --conversation-id / --request-id / --run-id / --name` 过滤。
+- **运行日志**（`observability.py`）：一次运行内通过 ContextVar 传递 `EventReporter`，在 query 接收、意图路由、语义缓存、记忆加载、LLM 执行/失败/fallback、工具批次与单次调用（含重试/超时）、token 窗口压缩（工具预览/轮次截断/历史摘要）、检索、CRAG 自反思、中断与最终结果等关键位置统一发射事件。写入 `data/logs/agentic.log`（可读滚动日志）与 `data/logs/agentic_events.jsonl`（结构化 JSONL，每行一带 `session_id/conversation_id/request_id/run_id/step/ts/data`）；`log_*` 配置项与 `--log-level / --log-dir / --log-json / --log-console / --no-log` 控制输出，`logs` 子命令（交互终端内为 `/logs`，默认按当前 `session_id` 过滤）支持按 `--session-id / --conversation-id / --request-id / --run-id / --name` 过滤。
 
 #### 会话 / 请求标识分层设计
 

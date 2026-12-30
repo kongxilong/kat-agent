@@ -25,14 +25,15 @@ dependencies = [
     "datasets>=4.5.0",
     "pillow>=12.1.0",
     "uvicorn>=0.30.0",
-]
-
-[project.optional-dependencies]
-retrieval = [
+    # src/agentic 顶层导入链强依赖检索底座，必须作为主依赖安装
     "fastembed>=0.7.0",
     "sqlite-vec>=0.1.9",
     "jieba>=0.42.1",
 ]
+
+[project.optional-dependencies]
+# 兼容旧安装命令；检索依赖已并入主依赖
+retrieval = []
 eval = [
     "ragas>=0.4.0",
 ]

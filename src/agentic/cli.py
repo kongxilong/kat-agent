@@ -1,14 +1,23 @@
 # Copyright (c) 2026 Kat Tech
 # SPDX-License-Identifier: Apache-2.0
-"""Kat Agentic RAG 平台命令行入口：python -m src.agentic.cli <command>"""
+"""Kat Agentic RAG 平台命令行入口。
+
+直接运行 ``python -m src.agentic.cli`` 进入交互式多轮会话；
+也可使用子命令（``python -m src.agentic.cli <command>``）做脚本化调用。
+交互终端内所有子命令均可用 ``/<command> [参数]`` 形式调用。
+"""
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
+import os
+import shlex
 import sys
 import warnings
 from pathlib import Path
+from typing import Any, Callable
 
 warnings.filterwarnings("ignore", message=r"invalid escape sequence", category=SyntaxWarning)
 
@@ -27,21 +36,54 @@ from .pipeline import AgenticPipeline
 from .storage import LocalStore, TABLE_DOCS
 
 
+class _Ansi:
+    RESET = "\033[0m"
+    DIM = "\033[2m"
+    CYAN = "\033[36m"
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    RED = "\033[31m"
+
+
+def _color(text: str, code: str) -> str:
+    """对齐 cli/cli.py 的着色策略，支持 CLI_COLOR / NO_COLOR。"""
+    mode = (os.environ.get("CLI_COLOR") or "auto").strip().lower()
+    if mode in ("never", "no", "false", "0", "off"):
+        return text
+    if mode not in ("always", "yes", "true", "1", "on", "force"):
+        if "NO_COLOR" in os.environ or not sys.stdout.isatty():
+            return text
+    return f"{code}{text}{_Ansi.RESET}"
+
+
 def _add_db_arg(parser: argparse.ArgumentParser) -> None:
-    # 不覆盖主解析器已解析的全局 --db
+    """子命令也接受全局开关（置于子命令前后均可），且不覆盖已解析的全局值。"""
     parser.add_argument("--db", default=argparse.SUPPRESS, help="SQLite 数据库路径（覆盖配置）")
+    parser.add_argument("--log-level", default=argparse.SUPPRESS, help="运行日志级别")
+    parser.add_argument("--log-dir", default=argparse.SUPPRESS, help="运行日志目录")
+    for flag in ("--log-json", "--log-console", "--no-log", "--no-spinner"):
+        parser.add_argument(flag, action="store_true", default=argparse.SUPPRESS)
+
+
+def _add_session_arg(parser: argparse.ArgumentParser, name: str, help_text: str) -> None:
+    # 子命令不覆盖根解析器的同名全局参数
+    parser.add_argument(name, default=argparse.SUPPRESS, help=help_text)
 
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Kat Agentic RAG 智能客服平台")
     p.add_argument("--db", default=None, help="SQLite 数据库路径（覆盖配置）")
+    p.add_argument("--session-id", default=None, help="交互会话 ID（不填自动生成）")
+    p.add_argument("--conversation-id", default=None, help="业务会话 ID（不填等于 session-id）")
+    p.add_argument("--user-id", default="default", help="交互用户 ID")
     p.add_argument("--log-level", default=None, help="运行日志级别（DEBUG/INFO/WARNING/ERROR）")
     p.add_argument("--log-dir", default=None, help="运行日志目录（默认 data/logs）")
     p.add_argument("--log-json", action="store_true", help="文本日志使用 JSON 格式")
     p.add_argument("--log-console", action="store_true", help="同时在控制台输出运行日志")
     p.add_argument("--no-log", action="store_true", help="关闭运行日志落盘")
     p.add_argument("--no-spinner", action="store_true", help="关闭终端转圈动画")
-    sub = p.add_subparsers(dest="command", required=True)
+    # 不带子命令时直接进入交互式多轮会话（类似 cli/cli.py）
+    sub = p.add_subparsers(dest="command", required=False)
 
     s = sub.add_parser("ingest", help="离线知识入库（目录/文件/jsonl）")
     _add_db_arg(s)
@@ -53,18 +95,18 @@ def _build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("chat", help="单轮问答（带意图路由/缓存/记忆）")
     _add_db_arg(s)
     s.add_argument("query")
-    s.add_argument("--session-id", default=None, help="会话 ID（不填自动生成）")
-    s.add_argument("--conversation-id", default=None, help="业务会话 ID（不填则等于 session-id）")
+    _add_session_arg(s, "--session-id", "会话 ID（不填自动生成）")
+    _add_session_arg(s, "--conversation-id", "业务会话 ID（不填则等于 session-id）")
+    _add_session_arg(s, "--user-id", "用户 ID")
     s.add_argument("--request-id", default=None, help="本次请求 ID（不填自动生成）")
-    s.add_argument("--user-id", default="default")
     s.add_argument("--dept", default=None)
     s.add_argument("--no-cache", action="store_true")
 
-    s = sub.add_parser("repl", help="多轮交互式对话")
+    s = sub.add_parser("repl", help="显式进入多轮交互式对话（与无子命令等价）")
     _add_db_arg(s)
-    s.add_argument("--session-id", default=None, help="会话 ID（不填启动时自动生成）")
-    s.add_argument("--conversation-id", default=None, help="业务会话 ID（不填则等于 session-id）")
-    s.add_argument("--user-id", default="default")
+    _add_session_arg(s, "--session-id", "会话 ID（不填启动时自动生成）")
+    _add_session_arg(s, "--conversation-id", "业务会话 ID（不填则等于 session-id）")
+    _add_session_arg(s, "--user-id", "用户 ID")
 
     s = sub.add_parser("maintain", help="离线记忆整理与过期缓存清理")
     _add_db_arg(s)
@@ -73,12 +115,13 @@ def _build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("skills", help="列出已加载的 skills")
     _add_db_arg(s)
     s = sub.add_parser("tables", help="列出所有数据表及用途说明")
+    _add_db_arg(s)
     s = sub.add_parser("stats", help="查看库统计")
     _add_db_arg(s)
 
     s = sub.add_parser("demo", help="运行内置端到端演示（入库+问答+路由+记忆）")
     _add_db_arg(s)
-    s.add_argument("--session-id", default=None, help="演示会话 ID（不填自动生成）")
+    _add_session_arg(s, "--session-id", "演示会话 ID（不填自动生成）")
 
     s = sub.add_parser("search", help="直接检索知识库（混合/文本/语义 + 模型精排）")
     _add_db_arg(s)
@@ -107,15 +150,16 @@ def _build_parser() -> argparse.ArgumentParser:
     s.add_argument("--limit", type=int, default=None)
     s.add_argument("--no-cache", action="store_true", help="pipeline 模式关闭语义缓存")
     s.add_argument("--save", default=None, help="保存评测报告 JSON 到指定路径")
-    s.add_argument("--session-id", default=None, help="评测会话 ID（不填自动生成）")
+    _add_session_arg(s, "--session-id", "评测会话 ID（不填自动生成）")
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("logs", help="查看 Agent 结构化运行日志")
+    _add_db_arg(s)
     s.add_argument("--limit", type=int, default=30)
     s.add_argument("--name", default=None, help="按事件名过滤（如 llm_start / tool_call_start）")
     s.add_argument("--run-id", default=None)
-    s.add_argument("--session-id", default=None, help="按会话 ID 过滤")
-    s.add_argument("--conversation-id", default=None, help="按业务会话 ID 过滤")
+    _add_session_arg(s, "--session-id", "按会话 ID 过滤（默认当前会话）")
+    _add_session_arg(s, "--conversation-id", "按业务会话 ID 过滤")
     s.add_argument("--request-id", default=None, help="按请求 ID 过滤")
     s.add_argument("--json", action="store_true")
 
@@ -123,6 +167,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _cfg(args: argparse.Namespace) -> AgenticConfig:
+    # 交互终端内的 /cmd 复用启动时已装配的配置，避免重复装配与副作用
+    bound = getattr(args, "_cfg_obj", None)
+    if bound is not None:
+        return copy.copy(bound)
     cfg = AgenticConfig.load()
     if getattr(args, "db", None):
         cfg.db_path = args.db
@@ -186,46 +234,8 @@ def cmd_chat(args: argparse.Namespace) -> None:
 
 
 def cmd_repl(args: argparse.Namespace) -> None:
-    cfg = _cfg(args)
-    pipe = AgenticPipeline(cfg)
-    sid = args.session_id or new_session_id()
-    conv = args.conversation_id or sid
-    print(f"Kat Agentic RAG 多轮对话 | session_id={sid} | conversation_id={conv}")
-    print("输入 /exit 退出，/stats 查看统计，/session 查看会话，/session <id> 切换会话，/new 开启新会话。")
-    while True:
-        try:
-            q = input(">>> ").strip()
-        except EOFError:
-            break
-        if not q:
-            continue
-        if q in ("/exit", "/quit"):
-            break
-        if q == "/stats":
-            print(json.dumps(pipe.store.stats(), ensure_ascii=False))
-            continue
-        if q == "/new":
-            sid = new_session_id()
-            conv = sid
-            print(f"[new session] session_id={sid} | conversation_id={conv}")
-            continue
-        if q.startswith("/session"):
-            parts = q.split(maxsplit=1)
-            if len(parts) > 1:
-                sid = parts[1].strip()
-                conv = sid
-                print(f"[resume session] session_id={sid} | conversation_id={conv}")
-            else:
-                print(f"[session] session_id={sid} | conversation_id={conv}")
-            continue
-        rid = new_request_id()
-        with _spinner(cfg, "正在理解问题…") as sp:
-            resp = pipe.handle(
-                q, conversation_id=conv, session_id=sid, request_id=rid,
-                user_id=args.user_id, progress=sp.on_event,
-            )
-        print(f"[{resp.intent} | {resp.route_reason} | cache={resp.cache_hit or '-'} | "
-              f"request={rid}] {resp.answer}")
+    """兼容旧入口；与不带子命令启动的交互终端完全一致。"""
+    _interactive_loop(args)
 
 
 def cmd_maintain(args: argparse.Namespace) -> None:
@@ -413,7 +423,8 @@ def cmd_logs(args: argparse.Namespace) -> None:
     cfg = _cfg(args)
     events = get_event_logger().read_events(
         limit=args.limit, name=args.name, run_id=args.run_id,
-        session_id=args.session_id, conversation_id=args.conversation_id,
+        session_id=getattr(args, "session_id", None),
+        conversation_id=getattr(args, "conversation_id", None),
         request_id=args.request_id,
     )
     if args.json:
@@ -428,14 +439,226 @@ def cmd_logs(args: argparse.Namespace) -> None:
         print(f"{ev.get('time', '')} [{ids}] {ev.get('name', '')} | {data}")
 
 
+COMMANDS: dict[str, Callable[[argparse.Namespace], None]] = {
+    "ingest": cmd_ingest, "chat": cmd_chat,
+    "maintain": cmd_maintain, "skills": cmd_skills, "tables": cmd_tables,
+    "stats": cmd_stats, "demo": cmd_demo, "search": cmd_search,
+    "benchmark": cmd_benchmark, "evaluate": cmd_evaluate, "logs": cmd_logs,
+}
+
+_INTERACTIVE_HELP = """\
+命令（/cmd，参数与同名子命令一致，输入 /help 查看本帮助）：
+  会话   /help              显示帮助
+         /exit, /quit       退出
+         /session [id]      查看或切换会话（新会话续接指定 conversation）
+         /new               开启全新会话
+         /config            查看当前配置与会话标识
+  查询   /chat <问题>       等价于直接输入问题
+         /search <问题>     直接检索知识库 [--mode --top-k --dept --no-rerank --json]
+         /logs [选项]       查看运行日志 [--limit --name --session-id --request-id --json]
+  运维   /skills            列出可用 skills
+         /tables            列出所有数据表
+         /stats             查看库统计
+         /ingest <路径>     知识入库 [--mode --dept --hyde]
+         /maintain          记忆整理 [--min-retrievability]
+         /demo              运行端到端演示
+         /benchmark         BEIR 基准评测 [--dataset --modes ...]
+         /evaluate <数据集> RAG 评测 [--mode --ks --quality ...]
+  提示   直接输入自然语言问题即进入多轮会话；模型未就绪时仍可使用 /skills、/tables 等。
+"""
+
+
+def _print_interactive_help(out: Callable[[Any], None] = print) -> None:
+    out(_color(_INTERACTIVE_HELP.rstrip(), _Ansi.DIM))
+
+
+def _init_input_support() -> None:
+    """TTY 下启用历史记录与 /cmd 的 Tab 补全（对齐 cli/cli.py 的输入体验）。"""
+    if not sys.stdin.isatty():
+        return
+    try:
+        import locale
+        import readline
+
+        try:
+            locale.setlocale(locale.LC_ALL, "")
+        except locale.Error:
+            pass
+        names = sorted({"/" + c for c in COMMANDS} | {
+            "/help", "/exit", "/quit", "/new", "/session", "/config",
+            "/chat", "/repl",
+        })
+
+        def complete(text: str, state: int) -> str | None:
+            if not text.startswith("/"):
+                return None
+            matches = [n for n in names if n.startswith(text)]
+            return matches[state] + " " if state < len(matches) else None
+
+        readline.set_completer(complete)
+        readline.parse_and_bind("tab: complete")
+        readline.set_history_length(1000)
+    except Exception:  # noqa: BLE001 - 输入增强不可用时静默降级
+        pass
+
+
+def _run_slash_command(
+    cfg: AgenticConfig,
+    tokens: list[str],
+    say: Callable[[Any], None] = print,
+) -> bool:
+    """把 ``/<command> [args]`` 解析为子命令 Namespace 并复用对应 cmd_* 实现。"""
+    name = tokens[0].lstrip("/").lower()
+    if name not in COMMANDS:
+        return False
+    try:
+        args = _build_parser().parse_args([name, *tokens[1:]])
+    except SystemExit:
+        say(_color(f"[{name}] 参数有误，输入 /help 查看用法", _Ansi.YELLOW))
+        return True
+    args._cfg_obj = cfg
+    try:
+        COMMANDS[name](args)
+    except SystemExit:
+        pass
+    except Exception as exc:  # noqa: BLE001 - 交互终端不应因单个命令崩溃
+        say(_color(f"[{name}] 执行失败: {exc}", _Ansi.RED))
+    return True
+
+
+def _handle_query(
+    cfg: AgenticConfig,
+    pipe: Any,
+    query: str,
+    *,
+    session_id: str,
+    conversation_id: str,
+    user_id: str,
+    say: Callable[[Any], None] = print,
+) -> None:
+    rid = new_request_id()
+    with _spinner(cfg, "正在理解问题…") as sp:
+        resp = pipe.handle(
+            query, conversation_id=conversation_id, session_id=session_id,
+            request_id=rid, user_id=user_id, progress=sp.on_event,
+        )
+    say(f"[{resp.intent} | {resp.route_reason} | cache={resp.cache_hit or '-'} | "
+        f"request={rid}] {resp.answer}")
+
+
+def _interactive_loop(
+    args: argparse.Namespace,
+    *,
+    input_fn: Callable[[str], str] | None = None,
+    pipe_factory: Callable[[AgenticConfig], Any] | None = None,
+    out: Callable[[Any], None] | None = None,
+) -> None:
+    """交互式入口：自然语言走多轮会话，``/cmd`` 调用原有子命令。"""
+    _init_input_support()
+    cfg = _cfg(args)
+    read = input_fn or input
+    say = out or print
+    factory = pipe_factory or AgenticPipeline
+    sid = getattr(args, "session_id", None) or new_session_id()
+    conv = getattr(args, "conversation_id", None) or sid
+    uid = getattr(args, "user_id", None) or "default"
+    pipe: Any = None
+
+    say(_color("Kat Agentic RAG 智能客服", _Ansi.CYAN))
+    say(f"session_id={sid} | conversation_id={conv} | user_id={uid}")
+    say(_color("Ready. 直接输入问题进行多轮咨询，输入 /help 查看命令，/exit 退出。", _Ansi.DIM))
+
+    def get_pipe() -> Any:
+        nonlocal pipe
+        if pipe is None:
+            try:
+                pipe = factory(cfg)
+            except Exception as exc:  # noqa: BLE001 - 保持终端可用
+                say(_color(f"[初始化失败] {exc}", _Ansi.RED))
+                say(_color("模型/依赖就绪后再次提问即可；/skills、/tables、/logs 等命令仍可用。",
+                           _Ansi.DIM))
+        return pipe
+
+    while True:
+        try:
+            line = read(_color(">>> ", _Ansi.GREEN)).strip()
+        except EOFError:
+            say("\nBye.")
+            return
+        except KeyboardInterrupt:
+            say("\n（输入 /exit 退出，或继续提问）")
+            continue
+        if not line:
+            continue
+        if not line.startswith("/"):
+            p = get_pipe()
+            if p is not None:
+                _handle_query(cfg, p, line, session_id=sid,
+                              conversation_id=conv, user_id=uid, say=say)
+            continue
+
+        try:
+            tokens = shlex.split(line)
+        except ValueError as exc:
+            say(_color(f"[命令解析失败] {exc}", _Ansi.RED))
+            continue
+        if not tokens:
+            continue
+        cmd = tokens[0][1:].lower()
+        if cmd in ("exit", "quit"):
+            say("Bye.")
+            return
+        if cmd in ("help", "h", "?"):
+            _print_interactive_help(say)
+            continue
+        if cmd == "new":
+            sid = new_session_id()
+            conv = sid
+            say(_color(f"[new session] session_id={sid} | conversation_id={conv}", _Ansi.YELLOW))
+            continue
+        if cmd == "session":
+            if len(tokens) > 1:
+                sid = tokens[1]
+                conv = sid
+                say(_color(f"[resume session] session_id={sid} | conversation_id={conv}",
+                           _Ansi.YELLOW))
+            else:
+                say(f"[session] session_id={sid} | conversation_id={conv}")
+            continue
+        if cmd == "config":
+            say(json.dumps({
+                "session_id": sid, "conversation_id": conv, "user_id": uid,
+                "db_path": cfg.db_path, "skills_dir": cfg.skills_dir,
+                "embed_model": cfg.embed_model, "spinner": cfg.spinner,
+                "log_dir": cfg.log_dir, "log_enabled": cfg.log_enabled,
+            }, ensure_ascii=False, indent=2))
+            continue
+        if cmd == "chat":  # 兼容 "/chat 问题"，等价于直接提问
+            q = line.split(maxsplit=1)[1].strip() if len(line.split(maxsplit=1)) > 1 else ""
+            if q:
+                p = get_pipe()
+                if p is not None:
+                    _handle_query(cfg, p, q, session_id=sid,
+                                  conversation_id=conv, user_id=uid, say=say)
+            else:
+                say(_color("用法: /chat <问题>", _Ansi.YELLOW))
+            continue
+        if cmd == "repl":
+            say(_color("已在多轮交互终端中，直接输入问题即可。", _Ansi.DIM))
+            continue
+        if cmd == "logs" and not any(t == "--session-id" for t in tokens[1:]):
+            # 交互终端下 /logs 默认只看当前会话
+            tokens = [tokens[0], "--session-id", sid, *tokens[1:]]
+        if not _run_slash_command(cfg, tokens, say):
+            say(_color(f"未知命令 /{cmd}，输入 /help 查看可用命令。", _Ansi.YELLOW))
+
+
 def main() -> None:
     args = _build_parser().parse_args()
-    {
-        "ingest": cmd_ingest, "chat": cmd_chat, "repl": cmd_repl,
-        "maintain": cmd_maintain, "skills": cmd_skills, "tables": cmd_tables,
-        "stats": cmd_stats, "demo": cmd_demo, "search": cmd_search,
-        "benchmark": cmd_benchmark, "evaluate": cmd_evaluate, "logs": cmd_logs,
-    }[args.command](args)
+    if args.command is None or args.command == "repl":
+        _interactive_loop(args)
+        return
+    COMMANDS[args.command](args)
 
 
 if __name__ == "__main__":
