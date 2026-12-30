@@ -1,6 +1,6 @@
 # 04 · 会话目录、切换、运行日志与 token 账本
 
-> 系列文档：[返回使用主文档](../agentic_rag.md)
+> 系列文档：[返回使用主文档](../agentic.md)
 
 ## 会话目录（三来源综合）
 
@@ -91,3 +91,27 @@ with Spinner(enabled=cfg.spinner) as sp:
 token 优先取 API 返回的精确 `usage_metadata` / `token_usage`，缺失时按中英混合口径估算并标注 `source=estimated`，因此离线 Mock 模型也可完整统计。
 
 `/stat` 按会话读取并合计这些本地记录，展示当前模型、调用次数（区分 API 精确 / 估算）、输入/输出/总 token、缓存 token、分模型明细与账本路径；`--all` 跨 session 汇总，`--recent N` 显示最近 N 次调用明细，`--json` 输出结构化数据。详见 [05-model-and-fallback.md](05-model-and-fallback.md)。
+
+## 完整 LLM / 工具 I/O 落盘（`agent_io.jsonl`）
+
+`agentic.log` / `agentic_events.jsonl` 中的字段默认按 `log_preview_chars`（500 字）做预览截断；为便于排查消息组装、工具入参与响应，另在同一会话目录写入**不做截断**的 `agent_io.jsonl`（关闭分会话目录时为 `<log_dir>/agent_io.jsonl`），每条记录带 `seq / ts / session_id / conversation_id / request_id / run_id / step / phase / kind`：
+
+| `kind` | 内容 |
+| --- | --- |
+| `agent_input` | 本次 Agent 运行的 query、召回的完整初始 `messages`（system prompt + skills + memories + history + query）、`tool_schemas`、Top-K 技能/工具/记忆与预算 |
+| `llm_input` | 每次模型调用前的完整 `messages`（含前序 assistant `tool_calls` 与 `tool` 观测）、工具 schema、模型参数 |
+| `llm_output` | 模型完整响应：`content / tool_calls / usage / latency_ms` |
+| `llm_error` | 模型调用异常（含 `error_type`） |
+| `tool_batch_before` / `tool_batch_after` | 工具批次入参（`tool_call_id`、工具名与参数）及执行结果映射 |
+| `tool_before` / `tool_after` / `tool_error` | 单次工具执行前后完整入参、结果、重试与耗时 |
+| `agent_output` | 最终回答与完整 `messages` |
+
+事件流中附有 `io_seq` / `io_file` 可直接关联到完整记录。查看方式：
+
+```bash
+.venv/bin/python -m src.agentic.cli logs --io --limit 10
+.venv/bin/python -m src.agentic.cli logs --io --kind llm_input --json
+.venv/bin/python -m src.agentic.cli logs --io --kind tool_before --all --limit 20
+```
+
+交互终端内同样可用 `/logs --io`、`/logs --io --kind llm_output --json`。Python API：`from src.agentic import load_io_records, record_io`。

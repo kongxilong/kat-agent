@@ -4,6 +4,7 @@
 
 from .config import AgenticConfig, LLMConfig
 from .harness import AgentRuntime, Skill, ToolRegistry, load_skills
+from .io_log import IO_FILE_NAME, load_io_records, record_io
 from .knowledge import (
     CRAGReflector, HybridRetriever, KnowledgeIngestor, register_knowledge_tools,
 )
@@ -38,6 +39,7 @@ __all__ = [
     "SessionInfo", "discover_sessions", "find_session",
     "ModelOption", "active_model_name", "load_model_options",
     "record_llm_usage", "load_session_usage", "summarize_usage",
+    "IO_FILE_NAME", "load_io_records", "record_io",
     "BUILTIN_MODES", "ApprovalResult", "PermissionConfig", "PermissionManager", "PermissionMode",
     "LangSmithConfig", "LangSmithTraceCallback", "LocalTraceStore", "build_callbacks",
 ]

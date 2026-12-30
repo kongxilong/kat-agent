@@ -43,7 +43,7 @@ cp conf.yaml.example conf.yaml             # 可选，按需填 LLM 与权限配
 | --- | --- | --- |
 | 会话 | `/sessions [--source all\|current\|memory\|log]`、`/session [id]`、`/switch <id>`、`/new`、`/config` | 综合列出/切换会话、开启新会话、查看当前配置 |
 | 模型与统计 | `/model [名称]`、`/stat [--all --recent N --json]` | 查看/切换模型；查看当前 session 模型与 token 消耗合计 |
-| 查询 | `/chat <问题>`、`/search`、`/logs` | 等价于直接提问、直接检索、查看运行日志 |
+| 查询 | `/chat <问题>`、`/search`、`/logs` | 等价于直接提问、直接检索、查看运行日志（`/logs --io` 看完整 LLM/工具入参与响应） |
 | 可观测 | `/traces` | 本地 Run 树；`/traces --serve` 打开本地 Web UI（127.0.0.1:1985） |
 | 权限 | `/permissions [mode\|allow\|ask\|deny\|test\|reset]` | 查看/切换权限模式与工具组 |
 | 运维 | `/help`、`/skills`、`/tables`、`/stats`、`/ingest`、`/maintain`、`/demo` | 帮助、技能与表结构、入库、记忆整理、演示 |
@@ -60,6 +60,7 @@ cp conf.yaml.example conf.yaml             # 可选，按需填 LLM 与权限配
 >>> /stat --recent 5                # 当前 session 的 token 合计与最近 5 次调用
 >>> /permissions mode auto          # 切换权限模式
 >>> /logs --name llm_start --limit 5
+>>> /logs --io --kind llm_input --limit 2  # 查看 LLM 召回的完整 messages
 >>> /traces --serve
 >>> /ingest example/agentic/knowledge --mode full
 ```
@@ -111,19 +112,19 @@ with LocalStore(cfg.db_path, dim=cfg.embed_dim) as store:
 .venv/bin/python -m src.agentic.cli traces --serve
 ```
 
-全部子命令示例见 [03 · 命令行子命令参考](agentic_rag/03-cli-reference.md)。
+全部子命令示例见 [03 · 命令行子命令参考](agentic/03-cli-reference.md)。
 
 ## 6. 系列文档
 
 | 文档 | 内容 |
 |---|---|
-| [01 · 架构与模块](agentic_rag/01-architecture.md) | 模块职责、客服请求链路、四大责任实现要点 |
-| [02 · 存储底座与表结构](agentic_rag/02-storage-schema.md) | 单 SQLite 内的 Redis/MySQL mock、FTS5/vec0 表、替换真实存储 |
-| [03 · 命令行子命令参考](agentic_rag/03-cli-reference.md) | 所有脚本化子命令与参数示例 |
-| [04 · 会话目录、切换、运行日志与 token 账本](agentic_rag/04-sessions-and-logs.md) | 三来源会话目录、启动选择、标识分层、`session_id` 日志、`usage.jsonl` |
-| [05 · 模型配置、fallback_model 与 token 统计](agentic_rag/05-model-and-fallback.md) | LLM 参数、`fallback_model`/`fallbacks`、`/model`、`/stat` |
-| [06 · 工具执行前权限校验与审批](agentic_rag/06-permissions.md) | 权限模式、allow/ask/deny 规则、CLI 审批闭环 |
-| [07 · 本地 LangSmith 兼容可观测](agentic_rag/07-local-tracing.md) | 本地 Run 树、Web UI、自托管可选与云端防护 |
-| [08 · 扩展 Skills / Tools、LangGraph 进阶与稳定性](agentic_rag/08-harness-and-extensions.md) | Skill/Tool 扩展、checkpointer、fallback/上下文压缩/并发/中断 |
+| [01 · 架构与模块](agentic/01-architecture.md) | 模块职责、客服请求链路、四大责任实现要点 |
+| [02 · 存储底座与表结构](agentic/02-storage-schema.md) | 单 SQLite 内的 Redis/MySQL mock、FTS5/vec0 表、替换真实存储 |
+| [03 · 命令行子命令参考](agentic/03-cli-reference.md) | 所有脚本化子命令与参数示例 |
+| [04 · 会话目录、切换、运行日志与 token 账本](agentic/04-sessions-and-logs.md) | 三来源会话目录、启动选择、标识分层、`session_id` 日志、`usage.jsonl` 与 `agent_io.jsonl` 完整 I/O |
+| [05 · 模型配置、fallback_model 与 token 统计](agentic/05-model-and-fallback.md) | LLM 参数、`fallback_model`/`fallbacks`、`/model`、`/stat` |
+| [06 · 工具执行前权限校验与审批](agentic/06-permissions.md) | 权限模式、allow/ask/deny 规则、CLI 审批闭环 |
+| [07 · 本地 LangSmith 兼容可观测](agentic/07-local-tracing.md) | 本地 Run 树、Web UI、自托管可选与云端防护 |
+| [08 · 扩展 Skills / Tools、LangGraph 进阶与稳定性](agentic/08-harness-and-extensions.md) | Skill/Tool 扩展、checkpointer、fallback/上下文压缩/并发/中断 |
 
 相关独立文档：[检索引擎](retrieval.md) · [RAG 评测](evaluation.md) · [配置参考](configuration_reference.md) · [旧版 CLI](cli.md) · [版本更新记录](../update_record/)

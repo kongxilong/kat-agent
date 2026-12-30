@@ -7,6 +7,18 @@ from __future__ import annotations
 import pytest
 
 from src.agentic.config import AgenticConfig, LLMConfig
+
+
+@pytest.fixture(autouse=True)
+def _clean_agentic_env(monkeypatch):
+    """隔离外部 KAT_AGENTIC_* 环境变量，避免本机 conf.yaml/环境影响单测。"""
+    for key in (
+        "KAT_AGENTIC_BASE_URL", "KAT_AGENTIC_API_KEY", "KAT_AGENTIC_MODEL",
+        "KAT_AGENTIC_LLM_FALLBACK_MODEL", "KAT_AGENTIC_LLM_FALLBACK_BASE_URL",
+        "KAT_AGENTIC_LLM_FALLBACK_API_KEY", "KAT_AGENTIC_LLM_FALLBACKS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
 from src.agentic.harness import AgentRuntime, InterruptController
 from src.agentic.llm import FallbackChatModel, LLMResponse, create_chat_model
 from src.agentic.models import build_llm_config, load_model_options

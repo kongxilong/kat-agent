@@ -1,6 +1,6 @@
 # 05 · 模型配置、fallback_model 与 token 统计
 
-> 系列文档：[返回使用主文档](../agentic_rag.md)
+> 系列文档：[返回使用主文档](../agentic.md)
 
 ## 配置主模型与备用模型
 
@@ -54,7 +54,8 @@ AGENTIC:
         api_key: backup2-key
 ```
 
-- `AGENTIC.fallback_model` 是 `AGENTIC.LLM.fallback_model` 的顶层别名；两者可任选其一。
+- 同时兼容大写键名：`AGENTIC.LLM.FALLBACK_LLM` / `AGENTIC.FALLBACK_LLM` / 顶层 `FALLBACK_LLM` 与 `AGENTIC.LLM.FALLBACK_LLMS`，便于沿用既有 `conf.yaml` 风格；两种大小写可任选其一。
+- 主模型 400 `invalid_request_error`（如消息组装非法）或 401/403 鉴权错误属于确定性客户端错误，不会浪费重试次数，会立即失败并在 `agent_io.jsonl` 记录完整 `llm_input` / `llm_error`，便于快速定位。
 - 环境变量：`KAT_AGENTIC_LLM_FALLBACK_MODEL`（模型名字符串或 JSON 字典）、`KAT_AGENTIC_LLM_FALLBACK_BASE_URL`、`KAT_AGENTIC_LLM_FALLBACK_API_KEY`、`KAT_AGENTIC_LLM_FALLBACKS`（JSON 列表）、`KAT_AGENTIC_LLM_FALLBACK_RETRIES`、`KAT_AGENTIC_LLM_RETRY_BACKOFF`。
 - 主模型任何调用失败（限流 429、超时、连接错误、5xx 等）时，`FallbackChatModel` 按 `fallback_retries` 轮循环尝试主模型 + 备用模型，指数退避后切换，并发出 `llm_fallback` 事件。
 - 未配置 `LLM` 时自动使用离线 `MockChatModel`，可无密钥跑通全链路与 demo。完整参数见 `src/agentic/config.py`。

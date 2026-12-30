@@ -49,6 +49,8 @@ from ..llm import (
     ChatModel,
     FallbackChatModel,
     LLMResponse,
+    MockChatModel,
+    OpenAIChatModel,
     build_single_chat_model,
     create_chat_model,
     fallback_chat_model,
@@ -63,6 +65,7 @@ from ..observability import (
     reset_reporter,
     set_reporter,
 )
+from ..io_log import io_context, record_io
 from ..permissions import ApprovalHandler, PermissionConfig, PermissionManager
 from ..tracing import LangSmithTraceCallback, build_callbacks
 from .context import ContextManager, ContextResult, count_messages_tokens
@@ -437,7 +440,10 @@ class AgentRuntime:
         )
 
         def call_model(state: HarnessState) -> dict[str, Any]:
-            step = state["step"] + 1
+            with io_context(state["step"] + 1, "main"):
+                return _call_model(state, state["step"] + 1)
+
+        def _call_model(state: HarnessState, step: int) -> dict[str, Any]:
             t0 = time.perf_counter()
             stats = dict(state.get("context_stats") or {})
             # 1) 调用前 token 窗口检测与压缩
@@ -468,14 +474,25 @@ class AgentRuntime:
                 if self.trace_callback is not None
                 else contextlib.nullcontext()
             )
+            # 内置 ChatModel 已在 llm.py 记录完整 I/O；自定义 ChatModel 在此补齐
+            custom_llm_io = not isinstance(bound_llm, (OpenAIChatModel, MockChatModel, FallbackChatModel))
+            llm_dicts = _to_chat_dicts(base_msgs)
+            custom_io_in = (
+                record_io("llm_input", model=model_name, step=step, phase="main",
+                          messages=llm_dicts, tool_schemas=schemas)
+                if custom_llm_io else None
+            )
             with trace_ctx as span:
                 try:
-                    response: LLMResponse = bound_llm.invoke(_to_chat_dicts(base_msgs))
+                    response: LLMResponse = bound_llm.invoke(llm_dicts)
                     interrupted = self.interrupt.is_set()
                 except InterruptedError:
                     interrupted = True
                     response = LLMResponse(content="")
                 except Exception as exc:  # noqa: BLE001 - 记录失败后向上抛出
+                    if custom_io_in is not None:
+                        record_io("llm_error", model=model_name, step=step, phase="main",
+                                  error=str(exc), error_type=type(exc).__name__, io_seq=custom_io_in["seq"])
                     if rep:
                         rep.emit(
                             "llm_error",
@@ -486,10 +503,22 @@ class AgentRuntime:
                             latency_ms=round((time.perf_counter() - t0) * 1000, 2),
                         )
                     raise
+                if custom_io_in is not None:
+                    record_io(
+                        "llm_output", model=model_name, step=step, phase="main",
+                        response={
+                            "content": response.content,
+                            "tool_calls": [c.__dict__ if hasattr(c, "__dict__") else c
+                                           for c in response.tool_calls],
+                            "usage": getattr(response, "usage", {}),
+                        },
+                        io_seq=custom_io_in["seq"],
+                    )
                 if span is not None:
                     span["outputs"] = {
                         "content": response.content,
-                        "tool_calls": [c.__dict__ for c in response.tool_calls],
+                        "tool_calls": [c.__dict__ if hasattr(c, "__dict__") else c
+                                       for c in response.tool_calls],
                     }
             calls = [
                 {"id": c.id or f"call_{uuid.uuid4().hex[:8]}", "name": c.name, "args": c.arguments}
@@ -547,6 +576,10 @@ class AgentRuntime:
             return END
 
         def call_tools(state: HarnessState) -> dict[str, Any]:
+            with io_context(state["step"], "tools"):
+                return _call_tools(state)
+
+        def _call_tools(state: HarnessState) -> dict[str, Any]:
             assert tool_node is not None
             step = state["step"]
             last_msg = state["messages"][-1]
@@ -554,6 +587,12 @@ class AgentRuntime:
                 {"id": c.get("id", ""), "name": c["name"], "arguments": c.get("args", {})}
                 for c in ((last_msg.tool_calls or []) if isinstance(last_msg, AIMessage) else [])
             ]
+            io_batch_in = record_io(
+                "tool_batch_before",
+                step=step,
+                parallel=self.cfg.tool_parallel,
+                calls=pending,
+            )
             if rep:
                 rep.emit(
                     "tool_batch_start",
@@ -561,29 +600,42 @@ class AgentRuntime:
                     step=step,
                     parallel=self.cfg.tool_parallel,
                     calls=pending,
+                    io_seq=io_batch_in["seq"],
                 )
             t0 = time.perf_counter()
             out = tool_node.invoke({"messages": state["messages"]})
             new_msgs: list[ToolMessage] = out.get("messages") or []
+            latency_ms = round((time.perf_counter() - t0) * 1000, 2)
+            results = [
+                {
+                    "tool_call_id": m.tool_call_id or "",
+                    "name": m.name or "",
+                    "ok": getattr(m, "status", "success") == "success",
+                    "result": str(m.content),
+                }
+                for m in new_msgs
+            ]
+            io_batch_out = record_io(
+                "tool_batch_after",
+                step=step,
+                count=len(new_msgs),
+                latency_ms=latency_ms,
+                results=results,
+                io_seq=io_batch_in["seq"],
+            )
             traces = [dict(t) for t in state["traces"]]
             if traces:
-                traces[-1]["tool_results"] = [
-                    {
-                        "name": m.name or "",
-                        "ok": getattr(m, "status", "success") == "success",
-                        "result": str(m.content),
-                    }
-                    for m in new_msgs
-                ]
+                traces[-1]["tool_results"] = results
             if rep:
                 rep.emit(
                     "tool_batch_end",
                     message="工具批次完成",
                     step=step,
                     count=len(new_msgs),
-                    latency_ms=round((time.perf_counter() - t0) * 1000, 2),
-                    results=[{"name": m.name or "", "ok": getattr(m, "status", "success") == "success",
-                              "result": preview(m.content)} for m in new_msgs],
+                    latency_ms=latency_ms,
+                    results=[{"name": r["name"], "ok": r["ok"], "result": preview(r["result"])}
+                             for r in results],
+                    io_seq=io_batch_out["seq"],
                 )
             return {"messages": new_msgs, "traces": traces}
 
@@ -592,22 +644,23 @@ class AgentRuntime:
 
         def wrap_up(state: HarnessState) -> dict[str, Any]:
             """达到预算上限且仍有工具调用时，再让 LLM 汇总一次（不带工具）。"""
-            if rep:
-                rep.emit("wrap_up", message="达到步数预算，汇总结果中…", step=state["step"], budget=budget)
-            pre = self.context.fit(state["messages"], model_name=model_name, phase="wrap_up")
-            msg_updates: list[Any] = (
-                [RemoveMessage(id=REMOVE_ALL_MESSAGES)] + list(pre.messages) if pre.changed else []
-            )
-            response = self.llm.invoke(_to_chat_dicts(pre.messages))
-            interrupted = self.interrupt.is_set()
-            msg_updates.append(AIMessage(content=response.content))
-            return {
-                "messages": msg_updates,
-                "interrupted": interrupted,
-                "context_stats": self._context_update(
-                    pre, dict(state.get("context_stats") or {}), phase="wrap_up"
-                ),
-            }
+            with io_context(state["step"], "wrap_up"):
+                if rep:
+                    rep.emit("wrap_up", message="达到步数预算，汇总结果中…", step=state["step"], budget=budget)
+                pre = self.context.fit(state["messages"], model_name=model_name, phase="wrap_up")
+                msg_updates: list[Any] = (
+                    [RemoveMessage(id=REMOVE_ALL_MESSAGES)] + list(pre.messages) if pre.changed else []
+                )
+                response = self.llm.invoke(_to_chat_dicts(pre.messages))
+                interrupted = self.interrupt.is_set()
+                msg_updates.append(AIMessage(content=response.content))
+                return {
+                    "messages": msg_updates,
+                    "interrupted": interrupted,
+                    "context_stats": self._context_update(
+                        pre, dict(state.get("context_stats") or {}), phase="wrap_up"
+                    ),
+                }
 
         graph = StateGraph(HarnessState)
         graph.add_node("call_model", call_model)
@@ -684,6 +737,20 @@ class AgentRuntime:
             # 配有 checkpointer 时必须给 thread_id；未显式指定则生成一次性 id，避免串状态
             if cp and not thread_id:
                 thread_id = rep.run_id
+            agent_io_in = record_io(
+                "agent_input",
+                query=query,
+                model=self.model_name,
+                messages=messages,
+                tool_schemas=schemas,
+                selected_skills=[s.name for s in selected_skills],
+                selected_tools=chosen_tools,
+                used_memories=[str(m.get("memory_id", "")) for m in top_memories],
+                history_turns=len(list(history or [])),
+                max_steps=budget,
+                token_window=self.cfg.token_window_for(self.model_name),
+                permission_mode=self.permissions.mode,
+            )
             rep.emit(
                 "run_start",
                 message="开始执行 Agent 闭环",
@@ -697,6 +764,7 @@ class AgentRuntime:
                 max_steps=budget,
                 token_window=self.cfg.token_window_for(self.model_name),
                 permission_mode=self.permissions.mode,
+                io_seq=agent_io_in["seq"],
             )
             graph = self.build_graph(
                 schemas, chosen_tools, budget, checkpointer=cp, reporter=rep
@@ -734,6 +802,16 @@ class AgentRuntime:
             if final.get("interrupted") and not answer:
                 answer = "（已因中断信号终止）"
             latency_ms = (time.perf_counter() - t0) * 1000
+            agent_io_out = record_io(
+                "agent_output",
+                answer=answer,
+                messages=final_messages,
+                latency_ms=round(latency_ms, 2),
+                steps=final["step"],
+                interrupted=bool(final.get("interrupted")),
+                context_stats=dict(final.get("context_stats") or {}),
+                io_seq=agent_io_in["seq"],
+            )
             rep.emit(
                 "run_end",
                 message="Agent 闭环结束",
@@ -742,6 +820,8 @@ class AgentRuntime:
                 steps=final["step"],
                 interrupted=bool(final.get("interrupted")),
                 context_stats=dict(final.get("context_stats") or {}),
+                io_seq=agent_io_out["seq"],
+                io_file=agent_io_out["io_file"],
             )
             return RunResult(
                 answer=answer,

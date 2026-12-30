@@ -1,6 +1,6 @@
 # 02 · 存储底座与表结构
 
-> 系列文档：[返回使用主文档](../agentic_rag.md)
+> 系列文档：[返回使用主文档](../agentic.md)
 
 默认路径 `data/agentic.sqlite`，由 `storage/schema.py` 的 `ddl()` 一次建好。一个文件内按前缀/职责模拟两套系统，同时内嵌 FTS5 与 sqlite-vec 虚拟表。
 

@@ -1,6 +1,6 @@
 # 07 · 本地 LangSmith 兼容可观测（数据不出本机）
 
-> 系列文档：[返回使用主文档](../agentic_rag.md)
+> 系列文档：[返回使用主文档](../agentic.md)
 
 默认启用 **LangSmith 兼容的本地 Run 追踪**：通过 LangChain 回调 + 显式 LLM Span 采集
 `chain / llm / tool / retriever` 的完整调用树，按 LangSmith Run 数据模型

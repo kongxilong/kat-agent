@@ -25,6 +25,7 @@ from langchain_core.messages import (
 )
 
 from ..config import AgenticConfig
+from ..io_log import io_context
 from ..llm import ChatModel, create_chat_model
 from ..observability import emit
 
@@ -168,7 +169,8 @@ class ContextManager:
             {"role": "user", "content": raw},
         ]
         try:
-            resp = self.summarizer.invoke(prompt)
+            with io_context(0, "summarize"):
+                resp = self.summarizer.invoke(prompt)
             content = (resp.content or "").strip()
             if content and not content.startswith("[离线模型]"):
                 return content[:2000]

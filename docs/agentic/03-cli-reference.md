@@ -1,6 +1,6 @@
 # 03 · 命令行子命令参考
 
-> 系列文档：[返回使用主文档](../agentic_rag.md)
+> 系列文档：[返回使用主文档](../agentic.md)
 
 交互终端内所有命令以 `/cmd` 形式提供，参数与下列同名子命令一致；以下为脚本化 / 自动化调用方式。
 
@@ -56,6 +56,8 @@
 .venv/bin/python -m src.agentic.cli logs --session-id sess_xxx --json   # 只看某次会话
 .venv/bin/python -m src.agentic.cli logs --request-id req_xxx --json   # 只看某次请求
 .venv/bin/python -m src.agentic.cli logs --all --limit 30              # 汇总所有会话
+.venv/bin/python -m src.agentic.cli logs --io --limit 10               # 完整 LLM/工具入参与响应（agent_io.jsonl）
+.venv/bin/python -m src.agentic.cli logs --io --kind llm_input --json  # 只看 LLM 召回的完整 messages
 
 # 本地 LangSmith 兼容 Run 树（详见 07-local-tracing.md）
 .venv/bin/python -m src.agentic.cli traces

@@ -25,6 +25,7 @@ from .config import AgenticConfig
 from .harness import Spinner, load_skills
 from .knowledge import KnowledgeIngestor
 from .memory import MemoryManager
+from .io_log import load_io_records
 from .models import active_model_name, build_llm_config, find_model_option, load_model_options
 from .observability import (
     EventReporter,
@@ -210,6 +211,8 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_session_arg(s, "--conversation-id", "按业务会话 ID 过滤")
     s.add_argument("--request-id", default=None, help="按请求 ID 过滤")
     s.add_argument("--all", action="store_true", help="跨所有会话文件夹汇总日志")
+    s.add_argument("--io", action="store_true", help="查看完整 LLM / 工具入参与响应（agent_io.jsonl，不截断）")
+    s.add_argument("--kind", default=None, help="配合 --io 按类型过滤（agent_input/llm_input/llm_output/tool_before/tool_after/...）")
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("traces", help="查看本地 LangSmith 兼容 Run 追踪（--serve 启动本地 Web UI）")
@@ -647,6 +650,32 @@ def cmd_stat(args: argparse.Namespace) -> None:
 
 def cmd_logs(args: argparse.Namespace) -> None:
     cfg = _cfg(args)
+    if getattr(args, "io", False):
+        records = load_io_records(
+            limit=args.limit,
+            kind=getattr(args, "kind", None) or args.name,
+            session_id=getattr(args, "session_id", None),
+            request_id=args.request_id,
+            all_sessions=getattr(args, "all", False),
+            cfg=cfg,
+        )
+        if args.json:
+            print(json.dumps(records, ensure_ascii=False, indent=2, default=str))
+            return
+        for r in records:
+            meta = " ".join(
+                f"{k}={r.get(k)}" for k in ("session_id", "request_id", "run_id", "step")
+                if r.get(k) not in ("", None)
+            )
+            body = json.dumps(
+                {k: v for k, v in r.items() if k not in (
+                    "ts", "time", "kind", "session_id", "conversation_id",
+                    "request_id", "run_id", "step", "phase", "io_file", "seq",
+                )},
+                ensure_ascii=False, default=str,
+            )
+            print(f"{r.get('time', '')} [seq={r.get('seq')} {meta}] {r.get('kind', '')} | {body}")
+        return
     el = get_event_logger()
     events = el.read_events(
         limit=args.limit, name=args.name, run_id=args.run_id,

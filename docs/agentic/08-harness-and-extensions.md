@@ -1,6 +1,6 @@
 # 08 · 扩展 Skills / Tools、LangGraph 进阶与稳定性
 
-> 系列文档：[返回使用主文档](../agentic_rag.md)
+> 系列文档：[返回使用主文档](../agentic.md)
 
 ## 添加 Skill
 

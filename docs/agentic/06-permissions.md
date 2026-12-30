@@ -1,6 +1,6 @@
 # 06 · 工具执行前权限校验与审批
 
-> 系列文档：[返回使用主文档](../agentic_rag.md)
+> 系列文档：[返回使用主文档](../agentic.md)
 
 对齐 Claude Code 的权限模型：工具真正执行前由 `PermissionManager.check` 统一校验；判定为 `ask` 时，交互终端会暂停 Spinner 并提示：
 

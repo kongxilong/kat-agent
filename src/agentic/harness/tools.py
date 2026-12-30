@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..config import AgenticConfig
+from ..io_log import record_io
 from ..observability import emit, get_reporter
 from ..storage import LocalStore
 
@@ -113,12 +114,21 @@ class ToolRegistry:
         backoff = self.cfg.tool_retry_backoff
         t0 = time.perf_counter()
         last_err: Exception | None = None
+        io_in = record_io(
+            "tool_before",
+            tool=name,
+            arguments=args,
+            max_retries=max_retries,
+            expected_schema=spec.parameters,
+        )
         emit(
             "tool_call_start",
             message=f"执行工具 {name}…",
             tool=name,
             arguments=args,
             max_retries=max_retries,
+            io_seq=io_in["seq"],
+            io_file=io_in["io_file"],
         )
         for attempt in range(1, max_retries + 1):
             try:
@@ -126,6 +136,16 @@ class ToolRegistry:
                 latency_ms = (time.perf_counter() - t0) * 1000
                 self._audit(spec.name, args, result, success=True, retries=attempt - 1,
                             latency_ms=latency_ms)
+                io_out = record_io(
+                    "tool_after",
+                    tool=name,
+                    ok=True,
+                    attempt=attempt,
+                    retries=attempt - 1,
+                    latency_ms=round(latency_ms, 2),
+                    result=result,
+                    io_seq=io_in["seq"],
+                )
                 emit(
                     "tool_call_end",
                     message=f"工具 {name} 完成",
@@ -135,11 +155,21 @@ class ToolRegistry:
                     retries=attempt - 1,
                     latency_ms=round(latency_ms, 2),
                     result=result,
+                    io_seq=io_out["seq"],
                 )
                 return result
             except Exception as exc:  # noqa: BLE001 - 统一重试策略
                 last_err = exc
                 logger.warning("Tool %s attempt %d/%d failed: %s", name, attempt, max_retries, exc)
+                record_io(
+                    "tool_error",
+                    tool=name,
+                    attempt=attempt,
+                    max_retries=max_retries,
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                    io_seq=io_in["seq"],
+                )
                 emit(
                     "tool_call_retry" if attempt < max_retries else "tool_call_error",
                     message=f"工具 {name} 第 {attempt}/{max_retries} 次失败",
@@ -147,6 +177,7 @@ class ToolRegistry:
                     attempt=attempt,
                     max_retries=max_retries,
                     error=str(exc),
+                    io_seq=io_in["seq"],
                 )
                 if attempt < max_retries:
                     time.sleep(backoff * (2 ** (attempt - 1)))
@@ -161,6 +192,7 @@ class ToolRegistry:
             retries=max_retries - 1,
             latency_ms=round(latency_ms, 2),
             error=str(last_err),
+            io_seq=io_in["seq"],
         )
         raise last_err  # type: ignore[misc]
 

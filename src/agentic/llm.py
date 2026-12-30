@@ -15,10 +15,11 @@ import logging
 import re
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Iterable, Protocol
 
 from .config import LLMConfig
+from .io_log import current_llm_phase, current_step, record_io
 from .observability import emit
 from .usage import estimate_tokens, record_llm_usage
 
@@ -123,26 +124,53 @@ class ChatModel(Protocol):
 
 
 def _to_langchain_messages(messages: list[dict[str, Any]]):
+    """dict 协议 -> LangChain 原生消息，严格保留 AIMessage.tool_calls 与 ToolMessage 配对。
+
+    OpenAI 协议要求每条 role='tool' 消息都能对应到前一条 assistant 消息中的 tool_calls；
+    因此必须完整还原 tool_calls（id / name / args），并剔除失去对应关系的孤立 tool 消息，
+    与 ``ReActAgent`` 直接传递 LangChain 原生消息的语义保持一致。
+    """
     from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
     out = []
+    pending_ids: set[str] = set()
+    dropped_orphans = 0
     for m in messages:
         role = m.get("role", "user")
         content = m.get("content", "")
         if role == "system":
             out.append(SystemMessage(content=content))
         elif role == "assistant":
-            out.append(AIMessage(content=content))
+            calls = [
+                {
+                    "id": str(c.get("id") or f"call_{uuid.uuid4().hex[:8]}"),
+                    "type": "tool_call",
+                    "name": c["name"],
+                    "args": c.get("arguments") or {},
+                }
+                for c in (m.get("tool_calls") or [])
+                if isinstance(c, dict) and c.get("name")
+            ]
+            pending_ids = {str(c["id"]) for c in calls}
+            out.append(AIMessage(content=content, tool_calls=calls))
         elif role == "tool":
+            tid = str(m.get("tool_call_id") or "")
+            if not tid or tid not in pending_ids:
+                if tid:
+                    dropped_orphans += 1
+                continue
             out.append(
                 ToolMessage(
                     content=content,
-                    tool_call_id=m.get("tool_call_id", ""),
+                    tool_call_id=tid,
                     name=m.get("name", ""),
                 )
             )
         else:
             out.append(HumanMessage(content=content))
+    if dropped_orphans:
+        logger.warning("Dropped %d orphan tool messages without preceding assistant tool_calls", dropped_orphans)
+        emit("llm_messages_sanitized", dropped_orphan_tools=dropped_orphans)
     return out
 
 
@@ -177,8 +205,49 @@ class OpenAIChatModel:
 
     def invoke(self, messages: list[dict[str, Any]]) -> LLMResponse:
         t0 = time.perf_counter()
-        llm = self._base.bind_tools(self.tools) if self.tools else self._base
-        ai = llm.invoke(_to_langchain_messages(messages))
+        step, phase = current_step(), current_llm_phase()
+        io_in = record_io(
+            "llm_input",
+            model=self.model_name,
+            step=step,
+            phase=phase,
+            messages=messages,
+            tool_schemas=self.tools,
+            config={
+                "base_url": self.cfg.base_url,
+                "model": self.cfg.model,
+                "temperature": self.cfg.temperature,
+                "max_tokens": self.cfg.max_tokens,
+                "timeout": self.cfg.timeout,
+            },
+        )
+        emit(
+            "llm_input",
+            message="LLM 入参已记录（完整 messages 见 agent_io.jsonl）",
+            step=step,
+            model=self.model_name,
+            phase=phase,
+            messages=len(messages),
+            tools=[s.get("name") for s in self.tools],
+            io_seq=io_in["seq"],
+            io_file=io_in["io_file"],
+        )
+        try:
+            llm = self._base.bind_tools(self.tools) if self.tools else self._base
+            ai = llm.invoke(_to_langchain_messages(messages))
+        except Exception as exc:  # noqa: BLE001 - 完整记录失败现场后向上抛出
+            record_io(
+                "llm_error",
+                model=self.model_name,
+                step=step,
+                phase=phase,
+                error=str(exc),
+                error_type=type(exc).__name__,
+                latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                messages=messages,
+                io_seq=io_in["seq"],
+            )
+            raise
         calls = [
             ToolCall(
                 id=c.get("id") or uuid.uuid4().hex[:8],
@@ -189,9 +258,35 @@ class OpenAIChatModel:
         ]
         resp = LLMResponse(content=ai.content or "", tool_calls=calls)
         resp.usage = _extract_usage(ai, messages, resp)
+        latency_ms = (time.perf_counter() - t0) * 1000
+        io_out = record_io(
+            "llm_output",
+            model=self.model_name,
+            step=step,
+            phase=phase,
+            response={
+                "content": resp.content,
+                "tool_calls": [asdict(c) for c in resp.tool_calls],
+                "usage": resp.usage,
+            },
+            latency_ms=round(latency_ms, 2),
+            io_seq=io_in["seq"],
+        )
+        emit(
+            "llm_output",
+            message="LLM 响应已记录（完整 response 见 agent_io.jsonl）",
+            step=step,
+            model=self.model_name,
+            phase=phase,
+            content=resp.content,
+            tool_calls=[c.name for c in resp.tool_calls],
+            usage=resp.usage,
+            io_seq=io_out["seq"],
+            io_file=io_out["io_file"],
+        )
         record_llm_usage(
             model=self.model_name,
-            latency_ms=(time.perf_counter() - t0) * 1000,
+            latency_ms=latency_ms,
             phase="main",
             **_usage_kwargs(resp.usage),
         )
@@ -220,11 +315,58 @@ class MockChatModel:
 
     def invoke(self, messages: list[dict[str, Any]]) -> LLMResponse:
         t0 = time.perf_counter()
+        step, phase = current_step(), current_llm_phase()
+        io_in = record_io(
+            "llm_input",
+            model=self.model_name,
+            step=step,
+            phase=phase,
+            messages=messages,
+            tool_schemas=self.tools,
+            config={"model": self.cfg.model or "mock"},
+        )
+        emit(
+            "llm_input",
+            message="LLM 入参已记录（完整 messages 见 agent_io.jsonl）",
+            step=step,
+            model=self.model_name,
+            phase=phase,
+            messages=len(messages),
+            tools=[s.get("name") for s in self.tools],
+            io_seq=io_in["seq"],
+            io_file=io_in["io_file"],
+        )
         resp = self._invoke(messages)
         resp.usage = _estimated_usage(messages, resp)
+        latency_ms = (time.perf_counter() - t0) * 1000
+        io_out = record_io(
+            "llm_output",
+            model=self.model_name,
+            step=step,
+            phase=phase,
+            response={
+                "content": resp.content,
+                "tool_calls": [asdict(c) for c in resp.tool_calls],
+                "usage": resp.usage,
+            },
+            latency_ms=round(latency_ms, 2),
+            io_seq=io_in["seq"],
+        )
+        emit(
+            "llm_output",
+            message="LLM 响应已记录（完整 response 见 agent_io.jsonl）",
+            step=step,
+            model=self.model_name,
+            phase=phase,
+            content=resp.content,
+            tool_calls=[c.name for c in resp.tool_calls],
+            usage=resp.usage,
+            io_seq=io_out["seq"],
+            io_file=io_out["io_file"],
+        )
         record_llm_usage(
             model=self.model_name,
-            latency_ms=(time.perf_counter() - t0) * 1000,
+            latency_ms=latency_ms,
             phase="mock",
             **_usage_kwargs(resp.usage),
         )
@@ -337,7 +479,17 @@ def classify_llm_error(exc: BaseException) -> str:
 
 
 def is_retryable_error(exc: BaseException) -> bool:
-    """是否值得切换模型重试。调用失败（含限流/超时/连接/服务端错误）均尝试 backup。"""
+    """是否值得切换模型重试。
+
+    400 invalid_request_error（如消息组装非法）、401/403 鉴权等确定性客户端错误
+    换备用模型也不会成功，直接失败以便快速定位；限流/超时/连接/5xx 才切换 backup。
+    """
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    if any(k in name for k in ("badrequest", "authentication", "permission", "notfound")):
+        return False
+    if any(k in text for k in ('"code": "invalid_request_error"', "invalid_request_error", " 400 ", " 401 ", " 403 ", " 404 ")):
+        return False
     return True
 
 
@@ -396,20 +548,27 @@ class FallbackChatModel:
             except Exception as exc:  # noqa: BLE001 - 统一切换 backup 模型
                 last_exc = exc
                 kind = classify_llm_error(exc)
-                msg = f"attempt={attempt} model={name} kind={kind} error={exc}"
+                retryable = is_retryable_error(exc)
+                msg = f"attempt={attempt} model={name} kind={kind} retryable={retryable} error={exc}"
                 self.last_errors.append(msg)
-                logger.warning("LLM call failed (%s); will try next backup", msg)
+                logger.warning(
+                    "LLM call failed (%s); %s", msg,
+                    "will try next backup" if retryable else "non-retryable client error, aborting",
+                )
                 emit(
-                    "llm_fallback",
-                    message=f"模型 {name} 失败，切换备用模型…",
+                    "llm_fallback" if retryable else "llm_error",
+                    message=f"模型 {name} 失败，切换备用模型…" if retryable else f"模型 {name} 请求非法，停止重试",
                     model=name,
                     attempt=attempt,
                     ok=False,
                     kind=kind,
+                    retryable=retryable,
                     error=str(exc),
                 )
-                if attempt < total and is_retryable_error(exc):
+                if attempt < total and retryable:
                     time.sleep(self.backoff * (2 ** min(attempt - 1, 4)))
+                if not retryable:
+                    break
         raise RuntimeError(
             f"All LLM candidates failed after {total} attempts: {self.last_errors[-1]}"
         ) from last_exc

@@ -254,12 +254,21 @@ class AgenticConfig:
             section = {}
 
         llm_raw = section.get("LLM", {}) or {}
-        fallbacks = _env_json("KAT_AGENTIC_LLM_FALLBACKS", llm_raw.get("FALLBACK_LLMS", []))
+        # 兼容大小写两种键名（用户配置常用 FALLBACK_LLM / FALLBACK_LLMS）
+        fallbacks = _env_json(
+            "KAT_AGENTIC_LLM_FALLBACKS",
+            llm_raw.get("FALLBACK_LLMS", llm_raw.get("fallbacks", [])),
+        )
         if not isinstance(fallbacks, list):
             fallbacks = []
         fallback_model = _env_json_or_str(
             "KAT_AGENTIC_LLM_FALLBACK_MODEL",
-            llm_raw.get("FALLBACK_LLM", section.get("FALLBACK_LLM", {})),
+            llm_raw.get("FALLBACK_LLM")
+            or llm_raw.get("fallback_model")
+            or section.get("FALLBACK_LLM")
+            or section.get("fallback_model")
+            or raw.get("FALLBACK_LLM")
+            or {},
         )
         fb_base = os.environ.get("KAT_AGENTIC_LLM_FALLBACK_BASE_URL", "")
         fb_key = os.environ.get("KAT_AGENTIC_LLM_FALLBACK_API_KEY", "")
@@ -271,8 +280,8 @@ class AgenticConfig:
                 fb_spec["api_key"] = fb_key
             fallback_model = fb_spec
         elif isinstance(fallback_model, str) and fallback_model.strip():
-            fb_default_base = llm_raw.get("fallback_base_url", "")
-            fb_default_key = llm_raw.get("fallback_api_key", "")
+            fb_default_base = llm_raw.get("FALLBACK_BASE_URL", llm_raw.get("fallback_base_url", ""))
+            fb_default_key = llm_raw.get("FALLBACK_API_KEY", llm_raw.get("fallback_api_key", ""))
             if fb_base or fb_key or fb_default_base or fb_default_key:
                 fallback_model = {
                     "model": fallback_model.strip(),

@@ -11,7 +11,7 @@
 - **LangGraph ReAct Harness**：Top-K 动态加载 Skills/Tools/Memory，本地 Tool 与 MCP Tool 统一契约，工具并发保序执行、超时与指数退避重试。
 - **主备模型容错**：`fallback_model` / `fallbacks` 配置备用模型，主模型限流或失败自动切换；`/model` 会话内切换模型，`/stat` 按次记录并合计 token 消耗（`usage.jsonl`）。
 - **执行前权限审批**：对齐 Claude Code 的 `default / auto / plan / ask / deny` 模式与 `allow / ask / deny` 规则组，审批后在原执行闭环内继续，不重跑。
-- **会话与可观测**：会话目录综合当前会话 + SQLite 记忆 + 日志；按 session 分目录日志且每条带 `session_id`；本地 LangSmith 兼容 Run 树与 Web UI（默认 `127.0.0.1`，不上传云端）。
+- **会话与可观测**：会话目录综合当前会话 + SQLite 记忆 + 日志；按 session 分目录日志且每条带 `session_id`；`agent_io.jsonl` 完整记录每次 LLM 召回的 messages/响应与工具执行前后入参；本地 LangSmith 兼容 Run 树与 Web UI（默认 `127.0.0.1`，不上传云端）。
 
 ## 快速开始
 

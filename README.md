@@ -11,7 +11,7 @@ A local-first Agentic RAG platform for internal knowledge Q&A and general-purpos
 - **LangGraph ReAct harness**: dynamic Top-K Skills / Tools / Memory, unified local & MCP tool contract, parallel ordered tool execution, timeouts, and exponential-backoff retries.
 - **Primary/backup model failover**: configure `fallback_model` / `fallbacks`; automatic failover on rate limits or errors. `/model` switches models per session, `/stat` tracks per-call token usage in a local ledger (`usage.jsonl`).
 - **Pre-execution permissions**: Claude Code-style `default / auto / plan / ask / deny` modes plus `allow / ask / deny` rule groups; approval resumes the same LangGraph run without restarting.
-- **Sessions & local observability**: session catalog merged from current session + SQLite memory + log folders; per-session log directories with `session_id` on every record; local LangSmith-compatible Run tree and Web UI (bound to `127.0.0.1`, no cloud upload).
+- **Sessions & local observability**: session catalog merged from current session + SQLite memory + log folders; per-session log directories with `session_id` on every record; `agent_io.jsonl` captures full LLM messages/responses and tool before/after payloads; local LangSmith-compatible Run tree and Web UI (bound to `127.0.0.1`, no cloud upload).
 
 ## Quick Start
 

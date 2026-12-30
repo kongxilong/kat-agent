@@ -1,6 +1,6 @@
 # 01 · 架构与模块
 
-> 系列文档：[返回使用主文档](../agentic_rag.md)
+> 系列文档：[返回使用主文档](../agentic.md)
 
 面向内部知识答疑与智能客服场景，从 0 到 1 搭建的通用 Agentic RAG 平台。全部代码在 `src/agentic/`，**新增独立包，不改动旧的 `cli/`、`src/core/`、`src/agents/`**。
 
