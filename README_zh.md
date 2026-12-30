@@ -2,7 +2,7 @@
 
 本地运行的 Agentic RAG 智能客服与通用 Agent 平台，全部代码位于 `src/agentic/`。单 SQLite 文件承载知识库、分层记忆、语义缓存与工具审计；**无需外部 Redis / MySQL / 云服务，不配置 API Key 也能离线跑通全链路**，配置 OpenAI 兼容模型后即可获得真实推理能力。
 
-[English](README.md) ｜ [使用文档](docs/agentic_rag.md) ｜ [版本更新记录](update_record/README.md)
+[English](README.md) ｜ [使用文档](docs/agentic.md) ｜ [版本更新记录](update_record/README.md)
 
 ## 主要能力
 
@@ -86,8 +86,8 @@ with LocalStore(cfg.db_path, dim=cfg.embed_dim) as store:
 
 ## 文档
 
-- [使用文档（主文档）](docs/agentic_rag.md) — 安装、交互终端、命令、配置与示例
-- [系列文档：架构 / 表结构 / CLI / 会话与日志 / 模型与 fallback / 权限 / 本地追踪 / 扩展](docs/agentic_rag/01-architecture.md)
+- [使用文档（主文档）](docs/agentic.md) — 安装、交互终端、命令、配置与示例
+- [系列文档：架构 / 表结构 / CLI / 会话与日志 / 模型与 fallback / 权限 / 本地追踪 / 扩展](docs/agentic/01-architecture.md)
 - [检索引擎](docs/retrieval.md) · [RAG 评测](docs/evaluation.md) · [配置参考](docs/configuration_reference.md)
 - [版本更新记录](update_record/README.md)
 

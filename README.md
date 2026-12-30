@@ -2,7 +2,7 @@
 
 A local-first Agentic RAG platform for internal knowledge Q&A and general-purpose agents. All code lives in `src/agentic/`. A single SQLite file holds the knowledge base, layered memory, semantic cache, and tool audit logs. **No external Redis / MySQL / cloud services required — the full pipeline runs offline without an API key**, and switches to real LLM inference once an OpenAI-compatible model is configured.
 
-[中文](README_zh.md) ｜ [User Guide](docs/agentic_rag.md) ｜ [Update Records](update_record/README.md)
+[中文](README_zh.md) ｜ [User Guide](docs/agentic.md) ｜ [Update Records](update_record/README.md)
 
 ## Key Capabilities
 
@@ -18,7 +18,7 @@ A local-first Agentic RAG platform for internal knowledge Q&A and general-purpos
 ### 1. Install (Python ≥ 3.12)
 
 ```bash
-cd Kat-Agent
+cd kat-agent
 uv sync                 # or: .venv/bin/python -m pip install -e .
 ```
 
@@ -86,8 +86,8 @@ with LocalStore(cfg.db_path, dim=cfg.embed_dim) as store:
 
 ## Documentation
 
-- [User Guide (main)](docs/agentic_rag.md) — setup, REPL, commands, configuration, examples
-- [Series docs: architecture / schema / CLI / sessions & logs / models & fallback / permissions / tracing / extensions](docs/agentic_rag/01-architecture.md)
+- [User Guide (main)](docs/agentic.md) — setup, REPL, commands, configuration, examples
+- [Series docs: architecture / schema / CLI / sessions & logs / models & fallback / permissions / tracing / extensions](docs/agentic/01-architecture.md)
 - [Retrieval engine](docs/retrieval.md) · [Evaluation](docs/evaluation.md) · [Configuration reference](docs/configuration_reference.md)
 - [Update records](update_record/README.md)
 
