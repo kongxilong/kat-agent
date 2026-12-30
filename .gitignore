@@ -16,7 +16,7 @@ static/browser_history/*.gif
 .venv
 venv/
 
-.workbuddy/
+.workbuddy
 
 # Environment variables
 .env
