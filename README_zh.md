@@ -18,8 +18,23 @@
 ### 1. 安装依赖（Python ≥ 3.12）
 
 ```bash
-cd Kat-Agent
-uv sync                 # 或 .venv/bin/python -m pip install -e .
+# 1. Clone and setup
+git clone https://github.com/kongxilong/kat-agent.git 
+
+cd kat-agent
+
+chmod +x install.sh
+
+./install.sh
+
+# NOTE: `install.sh` installs the `codex` CLI, but you still need to configure Codex yourself
+# (e.g., set `OPENAI_API_KEY` and optionally `CODEX_PROFILE` in your environment).
+cp .env.example .env
+
+cp conf.yaml.example conf.yaml
+
+source .venv/bin/activate
+
 ```
 
 依赖含 `fastembed`、`sqlite-vec`、`jieba`，首次提问会下载本地 embedding 模型并缓存。

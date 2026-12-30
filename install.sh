@@ -13,17 +13,17 @@ source .dynamic_tools_venv/bin/activate
 
 
 #uv pip install -U crawl4ai
-uv pip install "crawl4ai==0.8.0" "cryptography==46.0.0"
+#uv pip install "crawl4ai==0.8.0" "cryptography==46.0.0"
 
 # Crawl4AI 的初始化命令。 它会：
 # 安装/更新 Playwright 所需的浏览器（Chromium 等）
 # 执行操作系统级别的检查（如 Linux 缺少的动态库）
 # 确认环境已准备好进行爬取
-crawl4ai-setup
+#crawl4ai-setup
 # 安装 Playwright 的系统级依赖。 Playwright 驱动的浏览器（如 Chromium）
 # 需要一些系统级的动态库（如 libgbm1、libnss3 等）才能运行。这个命令会自动检测并安装这些依赖，尤其在 Linux/CI 环境中非常必要
-playwright install-deps
+#playwright install-deps
 # 通过系统包管理器安装 Node.js 的包管理器 npm。 -y 表示自动确认，不弹提示。npm 是安装 Node.js 生态工具的前提
-apt install -y npm
+#apt install -y npm
 # 全局安装 OpenAI Codex CLI。 这是 OpenAI 推出的命令行编程助手工具，-g 表示全局安装，安装后可以在任意目录下通过 codex 命令调用
-npm install -g @openai/codex
+#npm install -g @openai/codex

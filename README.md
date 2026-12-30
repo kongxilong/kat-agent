@@ -18,8 +18,23 @@ A local-first Agentic RAG platform for internal knowledge Q&A and general-purpos
 ### 1. Install (Python ≥ 3.12)
 
 ```bash
+# 1. Clone and setup
+git clone https://github.com/kongxilong/kat-agent.git 
+
 cd kat-agent
-uv sync                 # or: .venv/bin/python -m pip install -e .
+
+chmod +x install.sh
+
+./install.sh
+
+# NOTE: `install.sh` installs the `codex` CLI, but you still need to configure Codex yourself
+# (e.g., set `OPENAI_API_KEY` and optionally `CODEX_PROFILE` in your environment).
+cp .env.example .env
+
+cp conf.yaml.example conf.yaml
+
+source .venv/bin/activate
+
 ```
 
 Includes `fastembed`, `sqlite-vec`, and `jieba`. The local embedding model is downloaded once on first use and cached afterwards.
