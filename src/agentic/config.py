@@ -15,7 +15,9 @@ LLM 容错与上下文窗口：
   AGENTIC.tool_parallel / tool_timeout 控制并发工具调用与超时；
   AGENTIC.log_* 控制运行日志（文本 + JSONL 事件流），spinner 控制终端动画；
   AGENTIC.permissions 控制工具执行前权限模式与 allow/ask/deny 规则组
-  （KAT_AGENTIC_PERMISSION_MODE 等环境变量可覆盖）。
+  （KAT_AGENTIC_PERMISSION_MODE 等环境变量可覆盖）；
+  AGENTIC.langsmith 控制本地优先的 LangSmith 兼容 Run 追踪与查看
+  （KAT_AGENTIC_LANGSMITH_* 环境变量可覆盖，默认不上传云端）。
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from typing import Any
 import yaml
 
 from .permissions import PermissionConfig
+from .tracing import LangSmithConfig
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -171,6 +174,7 @@ class AgenticConfig:
 
     llm: LLMConfig = field(default_factory=LLMConfig)
     permissions: PermissionConfig = field(default_factory=PermissionConfig)
+    langsmith: LangSmithConfig = field(default_factory=LangSmithConfig)
     raw: dict[str, Any] = field(default_factory=dict)
 
     def token_window_for(self, model_name: str = "") -> int:
@@ -274,5 +278,6 @@ class AgenticConfig:
             spinner=_env_bool("KAT_AGENTIC_SPINNER", section.get("spinner", True)),
             llm=llm,
             permissions=PermissionConfig.from_dict(section.get("permissions") or {}),
+            langsmith=LangSmithConfig.from_dict(section.get("langsmith") or {}),
             raw=section,
         )

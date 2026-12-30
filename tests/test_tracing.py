@@ -1,0 +1,118 @@
+# Copyright (c) 2026 Kat Tech
+# SPDX-License-Identifier: Apache-2.0
+"""本地 LangSmith 兼容追踪单测（离线、数据不出本机）。"""
+
+from __future__ import annotations
+
+import json
+from argparse import Namespace
+from typing import Any
+
+import pytest
+
+from src.agentic import AgenticConfig
+from src.agentic.cli import cmd_traces
+from src.agentic.harness import AgentRuntime, InterruptController, ToolRegistry
+from src.agentic.llm import LLMResponse, ToolCall
+from src.agentic.observability import make_reporter, reset_reporter, set_reporter
+from src.agentic.tracing import (
+    LangSmithConfig, LangSmithTraceCallback, LocalTraceStore,
+    assert_local_endpoint, build_callbacks, format_tree,
+)
+
+
+class ScriptedLLM:
+    def __init__(self):
+        self.model_name = "mock"
+        self.calls = 0
+
+    def bind_tools(self, tools: Any) -> "ScriptedLLM":
+        return self
+
+    def invoke(self, messages: list[dict[str, Any]]) -> LLMResponse:
+        self.calls += 1
+        if self.calls == 1:
+            return LLMResponse(content="", tool_calls=[
+                ToolCall(id="c1", name="echo", arguments={"text": "hi"})
+            ])
+        return LLMResponse(content="done")
+
+
+def test_local_trace_store_tree_and_stats(tmp_path):
+    store = LocalTraceStore(tmp_path / "traces.sqlite")
+    store.create_run("root", name="run", run_type="chain", session_id="s1", request_id="r1")
+    store.create_run("child", parent_run_id="root", name="echo", run_type="tool",
+                     session_id="s1", request_id="r1")
+    store.finish_run("child", status="success", outputs={"output": "ok"}, latency_ms=12.5)
+    store.finish_run("root", status="success", outputs={"answer": "done"}, latency_ms=30.0)
+
+    tree = store.get_run_tree("root")
+    assert tree is not None and len(tree["children"]) == 1
+    assert tree["children"][0]["name"] == "echo"
+    assert len(store.root_trees()) == 1
+    assert store.stats()["total_runs"] == 2
+    assert store.stats()["sessions"] == 1
+    assert "echo" in "\n".join(format_tree(tree))
+
+
+def test_endpoint_guard_blocks_cloud():
+    assert assert_local_endpoint("http://localhost:1984") == "http://localhost:1984"
+    assert assert_local_endpoint("http://127.0.0.1:1984")
+    assert assert_local_endpoint("http://192.168.1.10:1984")  # 内网自托管
+    with pytest.raises(ValueError, match="拒绝向云端端点"):
+        assert_local_endpoint("https://api.smith.langchain.com")
+    assert assert_local_endpoint("https://api.smith.langchain.com", allow_cloud=True)
+
+
+def test_build_callbacks_modes(tmp_path):
+    cfg = LangSmithConfig.from_dict({"mode": "off", "db_path": str(tmp_path / "off.sqlite")})
+    assert build_callbacks(cfg) == []
+    cfg = LangSmithConfig.from_dict({"mode": "local", "db_path": str(tmp_path / "local.sqlite")})
+    cbs = build_callbacks(cfg)
+    assert len(cbs) == 1 and isinstance(cbs[0], LangSmithTraceCallback)
+    # 自托管不可达时仍保留本地追踪，不抛错、不上传云端
+    cfg.mode = "self_hosted"
+    cfg.endpoint = "https://api.smith.langchain.com"
+    assert len(build_callbacks(cfg)) == 1
+
+
+def test_runtime_records_local_run_tree(tmp_path):
+    cfg = AgenticConfig.load()
+    cfg.db_path = str(tmp_path / "agent.sqlite")
+    cfg.log_enabled = False
+    cfg.langsmith.db_path = str(tmp_path / "traces.sqlite")
+    reg = ToolRegistry(cfg)
+    reg.register("echo", "回声", lambda text: "echo:" + text)
+    rt = AgentRuntime(
+        cfg, reg, ScriptedLLM(), [],
+        interrupt=InterruptController(install_signal=False),
+    )
+    tok = set_reporter(make_reporter(session_id="sess_x", request_id="req_x", user_id="u1"))
+    try:
+        res = rt.run("hi", skills=[], tool_names=["echo"])
+    finally:
+        reset_reporter(tok)
+    assert res.answer == "done"
+    store = LocalTraceStore(cfg.langsmith.db_path)
+    roots = store.root_trees()
+    assert len(roots) == 1
+    root = roots[0]
+    assert root["session_id"] == "sess_x" and root["request_id"] == "req_x"
+    types = {r["run_type"] for r in store.list_runs(limit=100)}
+    assert {"chain", "llm", "tool"} <= types
+
+
+def test_cli_traces_command(tmp_path, capsys):
+    cfg = AgenticConfig.load()
+    cfg.langsmith.db_path = str(tmp_path / "traces.sqlite")
+    store = LocalTraceStore(cfg.langsmith.db_path)
+    store.create_run("r1", name="root", run_type="chain", session_id="s1")
+    store.finish_run("r1", status="success", outputs={"answer": "ok"}, latency_ms=5.0)
+    args = Namespace(_cfg_obj=cfg, limit=10, session_id=None, request_id=None,
+                     run_id=None, prune_days=None, serve=False, json=False)
+    cmd_traces(args)
+    out = capsys.readouterr().out
+    assert "[traces]" in out and "root" in out
+    args.json = True
+    cmd_traces(args)
+    assert json.loads(capsys.readouterr().out)[0]["run_id"] == "r1"

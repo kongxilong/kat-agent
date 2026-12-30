@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import json
 import logging
@@ -56,6 +57,7 @@ from ..observability import (
     set_reporter,
 )
 from ..permissions import ApprovalHandler, PermissionConfig, PermissionManager
+from ..tracing import LangSmithTraceCallback, build_callbacks
 from .context import ContextManager, ContextResult, count_messages_tokens
 from .interrupt import InterruptController
 from .skills import Skill, select_top_k
@@ -241,6 +243,11 @@ class AgentRuntime:
             permissions if isinstance(permissions, PermissionManager)
             else PermissionManager(permissions or self.cfg.permissions)
         )
+        self.trace_callback = (
+            LangSmithTraceCallback(self.cfg.langsmith)
+            if self.cfg.langsmith.enabled and self.cfg.langsmith.mode != "off"
+            else None
+        )
 
     def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
         """注入交互式审批回调；审批阻塞期间 ReAct 图保持挂起，结果返回后继续执行。"""
@@ -420,23 +427,36 @@ class AgentRuntime:
                     prompt=preview(base_msgs[-1].content if base_msgs else ""),
                 )
 
-            try:
-                response: LLMResponse = bound_llm.invoke(_to_chat_dicts(base_msgs))
-                interrupted = self.interrupt.is_set()
-            except InterruptedError:
-                interrupted = True
-                response = LLMResponse(content="")
-            except Exception as exc:  # noqa: BLE001 - 记录失败后向上抛出
-                if rep:
-                    rep.emit(
-                        "llm_error",
-                        message="LLM 调用失败",
-                        step=step,
-                        model=model_name,
-                        error=str(exc),
-                        latency_ms=round((time.perf_counter() - t0) * 1000, 2),
-                    )
-                raise
+            trace_ctx = (
+                self.trace_callback.llm_span(
+                    model_name or "llm", {"messages": _to_chat_dicts(base_msgs)}
+                )
+                if self.trace_callback is not None
+                else contextlib.nullcontext()
+            )
+            with trace_ctx as span:
+                try:
+                    response: LLMResponse = bound_llm.invoke(_to_chat_dicts(base_msgs))
+                    interrupted = self.interrupt.is_set()
+                except InterruptedError:
+                    interrupted = True
+                    response = LLMResponse(content="")
+                except Exception as exc:  # noqa: BLE001 - 记录失败后向上抛出
+                    if rep:
+                        rep.emit(
+                            "llm_error",
+                            message="LLM 调用失败",
+                            step=step,
+                            model=model_name,
+                            error=str(exc),
+                            latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                        )
+                    raise
+                if span is not None:
+                    span["outputs"] = {
+                        "content": response.content,
+                        "tool_calls": [c.__dict__ for c in response.tool_calls],
+                    }
             calls = [
                 {"id": c.id or f"call_{uuid.uuid4().hex[:8]}", "name": c.name, "args": c.arguments}
                 for c in response.tool_calls
@@ -593,6 +613,7 @@ class AgentRuntime:
         conversation_id: str = "",
         request_id: str = "",
         user_id: str = "",
+        callbacks: Any = None,
     ) -> RunResult:
         """执行一次 LangGraph ReAct 闭环。"""
         t0 = time.perf_counter()
@@ -644,7 +665,15 @@ class AgentRuntime:
             graph = self.build_graph(
                 schemas, chosen_tools, budget, checkpointer=cp, reporter=rep
             )
-            config = {"configurable": {"thread_id": thread_id}} if thread_id else None
+            config: dict[str, Any] = (
+                {"configurable": {"thread_id": thread_id}} if thread_id else {}
+            )
+            # 本地优先的 LangSmith 兼容 Run 追踪（回调失败不影响主链路）
+            trace_callbacks = list(callbacks or []) + build_callbacks(
+                self.cfg.langsmith, self.trace_callback
+            )
+            if trace_callbacks:
+                config["callbacks"] = trace_callbacks
 
             initial: HarnessState = {
                 "messages": _from_chat_dicts(messages),
@@ -655,7 +684,7 @@ class AgentRuntime:
                 "context_stats": {},
             }
             try:
-                final = graph.invoke(initial, config=config) if config else graph.invoke(initial)
+                final = graph.invoke(initial, config=config or None)
             finally:
                 if self._owns_interrupt and interrupt is None:
                     controller.restore()
@@ -705,6 +734,7 @@ class AgentRuntime:
             "token_window": self.cfg.token_window_for(self.model_name),
             "tool_parallel": self.cfg.tool_parallel,
             "permission_mode": self.permissions.mode,
+            "langsmith": self.cfg.langsmith.as_dict(),
         }
 
 

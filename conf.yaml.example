@@ -80,6 +80,16 @@ AGENTIC:
     # 也可自定义模式:
     # modes:
     #   custom: {description: "自定义", allow: [knowledge_search], ask: [create_*], deny: [knowledge_ingest]}
+  # 本地优先的 LangSmith 兼容可观测（Run 树写本地 SQLite，不上传云端）
+  # mode: local(本地 SQLite + Web UI) / self_hosted(额外转发到本机自托管 LangSmith) / off(关闭)
+  langsmith:
+    enabled: true
+    mode: local
+    endpoint: http://localhost:1984   # 自托管 LangSmith 地址；非本地/内网端点会被拒绝
+    project: kat-agentic
+    db_path: data/logs/langsmith_traces.sqlite
+    tags: []
+    allow_cloud: false                # 默认禁止上传云端
   # 配置真实 OpenAI 兼容模型后，evaluate --quality ragas 会启用 RAGAS LLM 评判
   # LLM:
   #   base_url: https://api.deepseek.com

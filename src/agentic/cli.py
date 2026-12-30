@@ -35,6 +35,7 @@ from .observability import (
 from .permissions import ApprovalResult
 from .pipeline import AgenticPipeline
 from .storage import LocalStore, TABLE_DOCS
+from .tracing import LocalTraceStore, format_tree, serve_local_ui
 
 
 class _Ansi:
@@ -64,6 +65,9 @@ def _add_db_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--log-dir", default=argparse.SUPPRESS, help="运行日志目录")
     parser.add_argument("--permission-mode", default=argparse.SUPPRESS,
                         help="权限模式（default/auto/plan/ask/deny）")
+    parser.add_argument("--langsmith-mode", choices=["local", "self_hosted", "off"],
+                        default=argparse.SUPPRESS,
+                        help="本地 LangSmith 追踪模式（local/self_hosted/off）")
     for flag in ("--log-json", "--log-console", "--no-log", "--no-spinner"):
         parser.add_argument(flag, action="store_true", default=argparse.SUPPRESS)
 
@@ -87,6 +91,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-spinner", action="store_true", help="关闭终端转圈动画")
     p.add_argument("--permission-mode", default=None,
                    help="工具权限模式（default/auto/plan/ask/deny，可在终端用 /permissions 切换）")
+    p.add_argument("--langsmith-mode", choices=["local", "self_hosted", "off"], default=None,
+                   help="本地 LangSmith 追踪模式（默认 local，数据不出本机）")
     # 不带子命令时直接进入交互式多轮会话（类似 cli/cli.py）
     sub = p.add_subparsers(dest="command", required=False)
 
@@ -168,6 +174,18 @@ def _build_parser() -> argparse.ArgumentParser:
     s.add_argument("--request-id", default=None, help="按请求 ID 过滤")
     s.add_argument("--json", action="store_true")
 
+    s = sub.add_parser("traces", help="查看本地 LangSmith 兼容 Run 追踪（--serve 启动本地 Web UI）")
+    _add_db_arg(s)
+    s.add_argument("--serve", action="store_true", help="启动本地 Web UI（默认 127.0.0.1:1985）")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=1985)
+    s.add_argument("--run-id", default=None, help="查看指定 Run 的完整调用树")
+    s.add_argument("--limit", type=int, default=20)
+    s.add_argument("--session-id", default=None)
+    s.add_argument("--request-id", default=None)
+    s.add_argument("--prune-days", type=int, default=None, help="清理 N 天前的本地 Run")
+    s.add_argument("--json", action="store_true")
+
     return p
 
 
@@ -196,6 +214,9 @@ def _cfg(args: argparse.Namespace) -> AgenticConfig:
             cfg.permissions.set_mode(args.permission_mode)
         except ValueError as exc:
             print(_color(f"[权限模式] {exc}", _Ansi.YELLOW))
+    if getattr(args, "langsmith_mode", None):
+        cfg.langsmith.mode = args.langsmith_mode
+        cfg.langsmith.enabled = args.langsmith_mode != "off"
     configure_logging(
         cfg,
         enabled=cfg.log_enabled,
@@ -449,11 +470,49 @@ def cmd_logs(args: argparse.Namespace) -> None:
         print(f"{ev.get('time', '')} [{ids}] {ev.get('name', '')} | {data}")
 
 
+def cmd_traces(args: argparse.Namespace) -> None:
+    cfg = _cfg(args)
+    ls = cfg.langsmith
+    store = LocalTraceStore(ls.db_path)
+    if args.prune_days is not None:
+        n = store.prune(args.prune_days)
+        print(f"[traces] 已清理 {n} 条 {args.prune_days} 天前的本地 Run")
+        return
+    if args.serve:
+        serve_local_ui(ls, host=args.host, port=args.port)
+        return
+    if args.run_id:
+        tree = store.get_run_tree(args.run_id)
+        if tree is None:
+            print(_color(f"[traces] 未找到 Run: {args.run_id}", _Ansi.YELLOW))
+            return
+        if args.json:
+            print(json.dumps(tree, ensure_ascii=False, indent=2))
+            return
+        print("\n".join(format_tree(tree)))
+        return
+    roots = store.root_trees(
+        limit=args.limit, session_id=getattr(args, "session_id", None) or "",
+        request_id=getattr(args, "request_id", None) or "",
+    )
+    if args.json:
+        print(json.dumps(roots, ensure_ascii=False, indent=2))
+        return
+    stats = store.stats()
+    print(f"[traces] mode={ls.mode} db={ls.db_path} | 共 {stats['total_runs']} 个 Run，"
+          f"显示最近 {len(roots)} 个根 Run（--run-id <id> 查看调用树，--serve 打开本地 Web UI）")
+    for r in roots:
+        print(f"  {r['run_id'][:12]} | {r['run_type']:8s} | {r['status']:7s} | "
+              f"{r.get('latency_ms', 0):8.1f}ms | {r['name']} | "
+              f"session={r.get('session_id') or '-'} request={r.get('request_id') or '-'}")
+
+
 COMMANDS: dict[str, Callable[[argparse.Namespace], None]] = {
     "ingest": cmd_ingest, "chat": cmd_chat,
     "maintain": cmd_maintain, "skills": cmd_skills, "tables": cmd_tables,
     "stats": cmd_stats, "demo": cmd_demo, "search": cmd_search,
     "benchmark": cmd_benchmark, "evaluate": cmd_evaluate, "logs": cmd_logs,
+    "traces": cmd_traces,
 }
 
 _INTERACTIVE_HELP = """\
@@ -467,6 +526,7 @@ _INTERACTIVE_HELP = """\
   查询   /chat <问题>       等价于直接输入问题
          /search <问题>     直接检索知识库 [--mode --top-k --dept --no-rerank --json]
          /logs [选项]       查看运行日志 [--limit --name --session-id --request-id --json]
+         /traces [选项]     本地 LangSmith Run 追踪 [--run-id --serve --port --json --limit]
   运维   /skills            列出可用 skills
          /tables            列出所有数据表
          /stats             查看库统计
@@ -605,7 +665,7 @@ def _init_input_support() -> None:
             pass
         names = sorted({"/" + c for c in COMMANDS} | {
             "/help", "/exit", "/quit", "/new", "/session", "/config",
-            "/permissions", "/chat", "/repl",
+            "/permissions", "/traces", "/chat", "/repl",
         })
 
         def complete(text: str, state: int) -> str | None:
@@ -695,7 +755,7 @@ def _interactive_loop(
 
     say(_color("Kat Agentic RAG 智能客服", _Ansi.CYAN))
     say(f"session_id={sid} | conversation_id={conv} | user_id={uid} | "
-        f"permission_mode={cfg.permissions.mode}")
+        f"permission_mode={cfg.permissions.mode} | langsmith={cfg.langsmith.mode}")
     say(_color("Ready. 直接输入问题进行多轮咨询，输入 /help 查看命令，/exit 退出。", _Ansi.DIM))
 
     def get_pipe() -> Any:
@@ -770,6 +830,7 @@ def _interactive_loop(
                     "ask": cfg.permissions.ask,
                     "deny": cfg.permissions.deny,
                 },
+                "langsmith": cfg.langsmith.as_dict(),
             }, ensure_ascii=False, indent=2))
             continue
         if cmd == "permissions":
@@ -791,6 +852,9 @@ def _interactive_loop(
             continue
         if cmd == "logs" and not any(t == "--session-id" for t in tokens[1:]):
             # 交互终端下 /logs 默认只看当前会话
+            tokens = [tokens[0], "--session-id", sid, *tokens[1:]]
+        if cmd == "traces" and not any(t == "--session-id" for t in tokens[1:]):
+            # 交互终端下 /traces 默认只看当前会话
             tokens = [tokens[0], "--session-id", sid, *tokens[1:]]
         if not _run_slash_command(cfg, tokens, say):
             say(_color(f"未知命令 /{cmd}，输入 /help 查看可用命令。", _Ansi.YELLOW))

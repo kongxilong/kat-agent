@@ -18,6 +18,9 @@ from .retrieval import (
     chunk_text, create_reranker, tokenize_for_fts,
 )
 from .router import IntentRouter, QueryRewriter, SemanticCache
+from .tracing import (
+    LangSmithConfig, LangSmithTraceCallback, LocalTraceStore, build_callbacks,
+)
 from .storage import TABLE_DOCS, LocalStore
 
 __all__ = [
@@ -30,4 +33,5 @@ __all__ = [
     "CrossEncoderReranker", "HeuristicReranker", "create_reranker",
     "AgentEvent", "EventLogger", "EventReporter", "configure_logging",
     "BUILTIN_MODES", "ApprovalResult", "PermissionConfig", "PermissionManager", "PermissionMode",
+    "LangSmithConfig", "LangSmithTraceCallback", "LocalTraceStore", "build_callbacks",
 ]
