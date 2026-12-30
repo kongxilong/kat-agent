@@ -168,6 +168,7 @@ class AgenticPipeline:
             rep = make_reporter(
                 progress=progress, run_id=run_id, session_id=session_id,
                 conversation_id=conversation_id, request_id=request_id, user_id=user_id,
+                cfg=self.cfg,
             )
         elif reporter is not None:
             # 显式传入的 reporter 同步本次请求标识（评测等场景按样本复用 reporter 实例）
@@ -201,7 +202,7 @@ class AgenticPipeline:
 
             # 闲聊 / 转人工：轻量应答，不调用复杂 Agent
             if decision.intent == "chitchat":
-                answer = "您好，我是 Kat 智能客服，有什么可以帮您？"
+                answer = "您好，我是 Kat Agent，有什么可以帮您？"
             elif decision.intent == "handoff":
                 allowed, reason = self.permissions.check(
                     "create_ticket", {"question": query, "user_id": user_id}

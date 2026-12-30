@@ -623,12 +623,14 @@ class AgentRuntime:
             else make_reporter(
                 progress=progress, run_id=run_id, session_id=session_id,
                 conversation_id=conversation_id, request_id=request_id, user_id=user_id,
+                cfg=self.cfg,
             )
         )
         if rep is None:
             rep = make_reporter(
                 run_id=run_id, session_id=session_id,
                 conversation_id=conversation_id, request_id=request_id, user_id=user_id,
+                cfg=self.cfg,
             )
         token = set_reporter(rep)
         controller = interrupt or self.interrupt

@@ -29,8 +29,11 @@ from .observability import (
     EventReporter,
     configure_logging,
     get_event_logger,
+    get_session_logger,
     new_request_id,
     new_session_id,
+    safe_session_dir,
+    set_session_logger,
 )
 from .permissions import ApprovalResult
 from .pipeline import AgenticPipeline
@@ -68,7 +71,8 @@ def _add_db_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--langsmith-mode", choices=["local", "self_hosted", "off"],
                         default=argparse.SUPPRESS,
                         help="本地 LangSmith 追踪模式（local/self_hosted/off）")
-    for flag in ("--log-json", "--log-console", "--no-log", "--no-spinner"):
+    for flag in ("--log-json", "--log-console", "--no-log", "--no-spinner",
+                 "--no-log-per-session"):
         parser.add_argument(flag, action="store_true", default=argparse.SUPPRESS)
 
 
@@ -88,6 +92,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log-json", action="store_true", help="文本日志使用 JSON 格式")
     p.add_argument("--log-console", action="store_true", help="同时在控制台输出运行日志")
     p.add_argument("--no-log", action="store_true", help="关闭运行日志落盘")
+    p.add_argument("--no-log-per-session", action="store_true",
+                   help="关闭按 session 分文件夹存储日志（默认每个 session 一个目录）")
     p.add_argument("--no-spinner", action="store_true", help="关闭终端转圈动画")
     p.add_argument("--permission-mode", default=None,
                    help="工具权限模式（default/auto/plan/ask/deny，可在终端用 /permissions 切换）")
@@ -172,6 +178,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_session_arg(s, "--session-id", "按会话 ID 过滤（默认当前会话）")
     _add_session_arg(s, "--conversation-id", "按业务会话 ID 过滤")
     s.add_argument("--request-id", default=None, help="按请求 ID 过滤")
+    s.add_argument("--all", action="store_true", help="跨所有会话文件夹汇总日志")
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("traces", help="查看本地 LangSmith 兼容 Run 追踪（--serve 启动本地 Web UI）")
@@ -207,6 +214,8 @@ def _cfg(args: argparse.Namespace) -> AgenticConfig:
         cfg.log_console = True
     if getattr(args, "no_log", False):
         cfg.log_enabled = False
+    if getattr(args, "no_log_per_session", False):
+        cfg.log_per_session = False
     if getattr(args, "no_spinner", False):
         cfg.spinner = False
     if getattr(args, "permission_mode", None):
@@ -220,7 +229,6 @@ def _cfg(args: argparse.Namespace) -> AgenticConfig:
     configure_logging(
         cfg,
         enabled=cfg.log_enabled,
-        log_dir=cfg.log_dir,
         log_level=cfg.log_level,
         json_format=cfg.log_json,
         console=cfg.log_console,
@@ -251,6 +259,7 @@ def cmd_chat(args: argparse.Namespace) -> None:
     sid = args.session_id or new_session_id()
     rid = args.request_id or new_request_id()
     conv = args.conversation_id or sid
+    set_session_logger(sid, cfg=cfg)
     with _spinner(cfg, "正在理解问题…") as sp:
         resp = pipe.handle(
             args.query, conversation_id=conv, session_id=sid, request_id=rid,
@@ -306,6 +315,7 @@ def cmd_demo(args: argparse.Namespace) -> None:
     with _spinner(cfg, "演示知识入库中…"):
         rep = pipe.ingestor.ingest_dir(kb, mode="full")
     sid = args.session_id or new_session_id()
+    set_session_logger(sid, cfg=cfg)
     print(f"[demo] 入库 {rep.added} 篇文档 / {rep.chunks} 个切片 | session_id={sid}")
     for q in [
         "你好",
@@ -452,11 +462,13 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
 
 def cmd_logs(args: argparse.Namespace) -> None:
     cfg = _cfg(args)
-    events = get_event_logger().read_events(
+    el = get_event_logger()
+    events = el.read_events(
         limit=args.limit, name=args.name, run_id=args.run_id,
         session_id=getattr(args, "session_id", None),
         conversation_id=getattr(args, "conversation_id", None),
         request_id=args.request_id,
+        all_sessions=getattr(args, "all", False),
     )
     if args.json:
         print(json.dumps(events, ensure_ascii=False, indent=2))
@@ -518,14 +530,16 @@ COMMANDS: dict[str, Callable[[argparse.Namespace], None]] = {
 _INTERACTIVE_HELP = """\
 命令（/cmd，参数与同名子命令一致，输入 /help 查看本帮助）：
   会话   /help              显示帮助
-         /exit, /quit       退出
-         /session [id]      查看或切换会话（新会话续接指定 conversation）
+         exit, quit, /exit, /quit   退出（无需斜杠）
+         /sessions          列出已有会话与日志目录
+         /session [id]      查看或切换会话（支持列表序号，续接该 conversation）
+         /switch <id>       /session <id> 的别名
          /new               开启全新会话
          /config            查看当前配置与会话标识
          /permissions       查看/切换权限模式与 allow/ask/deny 工具组
   查询   /chat <问题>       等价于直接输入问题
          /search <问题>     直接检索知识库 [--mode --top-k --dept --no-rerank --json]
-         /logs [选项]       查看运行日志 [--limit --name --session-id --request-id --json]
+         /logs [选项]       查看运行日志 [--limit --name --session-id --all --json]
          /traces [选项]     本地 LangSmith Run 追踪 [--run-id --serve --port --json --limit]
   运维   /skills            列出可用 skills
          /tables            列出所有数据表
@@ -535,7 +549,8 @@ _INTERACTIVE_HELP = """\
          /demo              运行端到端演示
          /benchmark         BEIR 基准评测 [--dataset --modes ...]
          /evaluate <数据集> RAG 评测 [--mode --ks --quality ...]
-  提示   直接输入自然语言问题即进入多轮会话；模型未就绪时仍可使用 /skills、/tables 等。
+  提示   直接输入自然语言问题即进入多轮会话；每个 session 的日志单独存放在
+         <log_dir>/<session_id>/ 下；模型未就绪时仍可使用 /skills、/tables 等。
 """
 
 
@@ -664,8 +679,8 @@ def _init_input_support() -> None:
         except locale.Error:
             pass
         names = sorted({"/" + c for c in COMMANDS} | {
-            "/help", "/exit", "/quit", "/new", "/session", "/config",
-            "/permissions", "/traces", "/chat", "/repl",
+            "/help", "/exit", "/quit", "/new", "/session", "/sessions", "/switch",
+            "/config", "/permissions", "/traces", "/chat", "/repl",
         })
 
         def complete(text: str, state: int) -> str | None:
@@ -732,6 +747,32 @@ def _handle_query(
         f"request={rid}] {resp.answer}")
 
 
+def _activate_session(cfg: AgenticConfig, session_id: str) -> None:
+    """把全局日志器切到当前 session 的日志目录（关闭分会话模式时回到根目录）。"""
+    if cfg.log_per_session:
+        set_session_logger(session_id, cfg=cfg)
+    else:
+        set_session_logger(None, cfg=cfg)
+
+
+def _list_sessions(
+    current_sid: str, say: Callable[[Any], None]
+) -> list[str]:
+    """列出日志根目录下已有会话，返回可用于切换的目录名列表。"""
+    el = get_event_logger()
+    sessions = el.list_sessions()
+    current_dir = safe_session_dir(current_sid)
+    if current_dir not in sessions:
+        sessions.insert(0, current_dir)
+    if not sessions:
+        say(_color("[sessions] 暂无历史会话日志", _Ansi.DIM))
+        return []
+    for i, name in enumerate(sessions, 1):
+        mark = " *" if name == current_dir else ""
+        say(f"  {i:2d}. {name}{mark}  ({el.base_log_dir / name})")
+    return sessions
+
+
 def _interactive_loop(
     args: argparse.Namespace,
     *,
@@ -749,14 +790,16 @@ def _interactive_loop(
     sid = getattr(args, "session_id", None) or new_session_id()
     conv = getattr(args, "conversation_id", None) or sid
     uid = getattr(args, "user_id", None) or "default"
+    _activate_session(cfg, sid)
     pipe: Any = None
     spinner_box: dict[str, Any] = {"current": None}
     approval = _ApprovalBridge(read, say, spinner_box)
 
     say(_color("Kat Agentic RAG 智能客服", _Ansi.CYAN))
     say(f"session_id={sid} | conversation_id={conv} | user_id={uid} | "
-        f"permission_mode={cfg.permissions.mode} | langsmith={cfg.langsmith.mode}")
-    say(_color("Ready. 直接输入问题进行多轮咨询，输入 /help 查看命令，/exit 退出。", _Ansi.DIM))
+        f"permission_mode={cfg.permissions.mode} | langsmith={cfg.langsmith.mode} | "
+        f"log_dir={get_event_logger().log_dir}")
+    say(_color("Ready. 直接输入问题进行多轮咨询，输入 /help 查看命令，exit 或 /exit 退出。", _Ansi.DIM))
 
     def get_pipe() -> Any:
         nonlocal pipe
@@ -778,10 +821,13 @@ def _interactive_loop(
             say("\nBye.")
             return
         except KeyboardInterrupt:
-            say("\n（输入 /exit 退出，或继续提问）")
+            say("\n（输入 exit 或 /exit 退出，或继续提问）")
             continue
         if not line:
             continue
+        if line.lower() in ("exit", "quit"):
+            say("Bye.")
+            return
         if not line.startswith("/"):
             p = get_pipe()
             if p is not None:
@@ -804,26 +850,46 @@ def _interactive_loop(
         if cmd in ("help", "h", "?"):
             _print_interactive_help(say)
             continue
+        if cmd == "sessions":
+            _list_sessions(sid, say)
+            continue
         if cmd == "new":
             sid = new_session_id()
             conv = sid
-            say(_color(f"[new session] session_id={sid} | conversation_id={conv}", _Ansi.YELLOW))
+            _activate_session(cfg, sid)
+            say(_color(f"[new session] session_id={sid} | conversation_id={conv} | "
+                       f"log_dir={get_event_logger().log_dir}", _Ansi.YELLOW))
             continue
-        if cmd == "session":
+        if cmd in ("session", "switch"):
             if len(tokens) > 1:
-                sid = tokens[1]
+                target = tokens[1]
+                if target.isdigit():
+                    sessions = _list_sessions(sid, say)
+                    idx = int(target)
+                    if not (1 <= idx <= len(sessions)):
+                        say(_color(f"[session] 序号越界: {target}", _Ansi.RED))
+                        continue
+                    target = sessions[idx - 1]
+                sid = target
                 conv = sid
-                say(_color(f"[resume session] session_id={sid} | conversation_id={conv}",
-                           _Ansi.YELLOW))
+                _activate_session(cfg, sid)
+                say(_color(f"[resume session] session_id={sid} | conversation_id={conv} | "
+                           f"log_dir={get_event_logger().log_dir}", _Ansi.YELLOW))
+            elif cmd == "session":
+                say(f"[session] session_id={sid} | conversation_id={conv} | "
+                    f"log_dir={get_event_logger().log_dir}")
+                _list_sessions(sid, say)
             else:
-                say(f"[session] session_id={sid} | conversation_id={conv}")
+                say(_color("用法: /switch <session_id 或 /sessions 序号>", _Ansi.YELLOW))
             continue
         if cmd == "config":
             say(json.dumps({
                 "session_id": sid, "conversation_id": conv, "user_id": uid,
                 "db_path": cfg.db_path, "skills_dir": cfg.skills_dir,
                 "embed_model": cfg.embed_model, "spinner": cfg.spinner,
-                "log_dir": cfg.log_dir, "log_enabled": cfg.log_enabled,
+                "log_dir": cfg.log_dir, "log_per_session": cfg.log_per_session,
+                "session_log_dir": str(get_event_logger().log_dir),
+                "log_enabled": cfg.log_enabled,
                 "permission_mode": cfg.permissions.mode,
                 "permissions": {
                     "allow": cfg.permissions.allow,
@@ -850,7 +916,7 @@ def _interactive_loop(
         if cmd == "repl":
             say(_color("已在多轮交互终端中，直接输入问题即可。", _Ansi.DIM))
             continue
-        if cmd == "logs" and not any(t == "--session-id" for t in tokens[1:]):
+        if cmd == "logs" and not any(t in ("--session-id", "--all") for t in tokens[1:]):
             # 交互终端下 /logs 默认只看当前会话
             tokens = [tokens[0], "--session-id", sid, *tokens[1:]]
         if cmd == "traces" and not any(t == "--session-id" for t in tokens[1:]):

@@ -13,7 +13,8 @@ LLM 容错与上下文窗口：
   AGENTIC.token_window 为默认 token 窗口，model_token_windows 可按模型覆盖；
   AGENTIC.context_* 控制 tool 输出预览、历史截断与历史摘要；
   AGENTIC.tool_parallel / tool_timeout 控制并发工具调用与超时；
-  AGENTIC.log_* 控制运行日志（文本 + JSONL 事件流），spinner 控制终端动画；
+  AGENTIC.log_* 控制运行日志（文本 + JSONL 事件流，log_per_session 分会话文件夹），
+  spinner 控制终端动画；
   AGENTIC.permissions 控制工具执行前权限模式与 allow/ask/deny 规则组
   （KAT_AGENTIC_PERMISSION_MODE 等环境变量可覆盖）；
   AGENTIC.langsmith 控制本地优先的 LangSmith 兼容 Run 追踪与查看
@@ -166,6 +167,7 @@ class AgenticConfig:
     # 运行日志与终端 Spinner
     log_enabled: bool = True
     log_dir: str = "data/logs"
+    log_per_session: bool = True
     log_level: str = "INFO"
     log_json: bool = False
     log_console: bool = False
@@ -271,6 +273,9 @@ class AgenticConfig:
             context_token_budget=_env_int("KAT_AGENTIC_CONTEXT_TOKEN_BUDGET", section.get("context_token_budget", 6000)),
             log_enabled=_env_bool("KAT_AGENTIC_LOG_ENABLED", section.get("log_enabled", True)),
             log_dir=str(g("log_dir", "data/logs")),
+            log_per_session=_env_bool(
+                "KAT_AGENTIC_LOG_PER_SESSION", section.get("log_per_session", True)
+            ),
             log_level=str(g("log_level", "INFO")),
             log_json=_env_bool("KAT_AGENTIC_LOG_JSON", section.get("log_json", False)),
             log_console=_env_bool("KAT_AGENTIC_LOG_CONSOLE", section.get("log_console", False)),

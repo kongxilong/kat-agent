@@ -18,10 +18,12 @@ step / 时间戳的事件：
     retrieval / crag_reflect / ingest / run_end
 
 事件同时写入两处：
-1. ``<log_dir>/agentic.log``：人类可读的滚动日志（INFO 级别）；
-2. ``<log_dir>/agentic_events.jsonl``：每行一个结构化 JSON 事件，便于检索与统计。
+1. ``<log_dir>/[<session_id>/]agentic.log``：人类可读的滚动日志（INFO 级别）；
+2. ``<log_dir>/[<session_id>/]agentic_events.jsonl``：每行一个结构化 JSON 事件。
 
-Spinner 等 UI 组件只需订阅 ``progress`` 回调即可显示实时阶段，无需侵入业务逻辑。
+默认 ``log_per_session=True``：每个 session 独立一个日志子目录，切换会话时日志器
+随之切换；设为 False 时保持旧的扁平目录结构。Spinner 等 UI 组件只需订阅
+``progress`` 回调即可显示实时阶段，无需侵入业务逻辑。
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ import contextvars
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -46,6 +49,14 @@ _CURRENT_REPORTER: contextvars.ContextVar["EventReporter | None"] = contextvars.
 )
 _DEFAULT_EVENT_LOGGER: "EventLogger | None" = None
 _DEFAULT_LOCK = threading.RLock()
+_SESSION_LOGGERS: dict[tuple[Any, ...], "EventLogger"] = {}
+_SAFE_SESSION_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def safe_session_dir(session_id: str) -> str:
+    """把 session_id 转成安全的单层目录名，避免路径穿越。"""
+    name = _SAFE_SESSION_RE.sub("_", str(session_id or "").strip()).strip("._")
+    return name[:80] or "default"
 
 
 def new_run_id() -> str:
@@ -177,13 +188,15 @@ class _JsonLineHandler(logging.Handler):
 
 
 class EventLogger:
-    """结构化运行日志：文本滚动日志 + JSONL 事件流。"""
+    """结构化运行日志：文本滚动日志 + JSONL 事件流，支持按 session 分文件夹。"""
 
     def __init__(
         self,
         cfg: AgenticConfig | None = None,
         *,
         log_dir: str | Path | None = None,
+        session_id: str | None = None,
+        per_session: bool | None = None,
         log_level: str | None = None,
         json_format: bool | None = None,
         console: bool | None = None,
@@ -191,8 +204,22 @@ class EventLogger:
         preview_chars: int | None = None,
     ):
         cfg = cfg or AgenticConfig.load()
+        self.cfg = cfg
         self.enabled = cfg.log_enabled if enabled is None else enabled
-        self.log_dir = Path(log_dir or cfg.log_dir)
+        self.base_log_dir = Path(log_dir or cfg.log_dir)
+        self.session_id = str(session_id or "")
+        # 显式传 log_dir 时视为精确目录；分会话模式由配置或 per_session 显式控制
+        if per_session is None:
+            use_per_session = cfg.log_per_session if log_dir is None else False
+        else:
+            use_per_session = per_session
+        self.per_session = bool(use_per_session)
+        self.session_dir = safe_session_dir(self.session_id) if self.session_id else ""
+        self.log_dir = (
+            self.base_log_dir / self.session_dir
+            if self.per_session and self.session_dir
+            else self.base_log_dir
+        )
         self.log_level = str(log_level or cfg.log_level).upper()
         self.json_format = cfg.log_json if json_format is None else json_format
         self.console = cfg.log_console if console is None else console
@@ -203,8 +230,30 @@ class EventLogger:
         self._logger = logging.getLogger(f"kat.agentic.{id(self):x}")
         self._lock = threading.RLock()
         self._configured = False
-        if self.enabled:
+        # 分会话日志器立即建目录；根目录日志器惰性创建，避免分会话模式下产生空文件
+        if self.enabled and self.session_dir:
             self._configure()
+
+    def close(self) -> None:
+        """释放本实例持有的文件 handler（切换会话时避免句柄泄漏）。"""
+        with self._lock:
+            for h in list(self._logger.handlers):
+                self._logger.removeHandler(h)
+                h.close()
+            self._configured = False
+
+    def list_sessions(self) -> list[str]:
+        """列出日志根目录下已有日志文件的 session 目录（按修改时间倒序）。"""
+        if not self.base_log_dir.exists():
+            return []
+        found: list[tuple[float, str]] = []
+        for item in self.base_log_dir.iterdir():
+            if not item.is_dir():
+                continue
+            if not (item / "agentic_events.jsonl").exists() and not (item / "agentic.log").exists():
+                continue
+            found.append((item.stat().st_mtime, item.name))
+        return [name for _, name in sorted(found, reverse=True)]
 
     def _configure(self) -> None:
         with self._lock:
@@ -268,26 +317,12 @@ class EventLogger:
         )
         self._logger.handle(record)
 
-    def read_events(
-        self,
-        limit: int = 50,
-        *,
-        name: str | None = None,
-        run_id: str | None = None,
-        session_id: str | None = None,
-        conversation_id: str | None = None,
-        request_id: str | None = None,
-        user_id: str | None = None,
+    def _read_from_file(
+        self, path: Path, limit: int, filters: dict[str, Any]
     ) -> list[dict[str, Any]]:
-        """读取最近的 JSONL 事件（供 CLI logs 子命令或离线分析使用）。"""
-        if not self.jsonl_path.exists():
+        if not path.exists():
             return []
-        filters = {
-            "name": name, "run_id": run_id, "session_id": session_id,
-            "conversation_id": conversation_id, "request_id": request_id,
-            "user_id": user_id,
-        }
-        lines = self.jsonl_path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8").splitlines()
         out: list[dict[str, Any]] = []
         for line in reversed(lines):
             try:
@@ -301,11 +336,93 @@ class EventLogger:
                 break
         return list(reversed(out))
 
+    def read_events(
+        self,
+        limit: int = 50,
+        *,
+        name: str | None = None,
+        run_id: str | None = None,
+        session_id: str | None = None,
+        conversation_id: str | None = None,
+        request_id: str | None = None,
+        user_id: str | None = None,
+        all_sessions: bool = False,
+    ) -> list[dict[str, Any]]:
+        """读取最近的 JSONL 事件（供 CLI logs 子命令或离线分析使用）。
+
+        - 分会话模式下，传 ``session_id`` 会读取该 session 专属文件夹；
+        - ``all_sessions=True`` 时汇总所有 session 文件夹（含扁平旧日志）。
+        """
+        filters = {
+            "name": name, "run_id": run_id, "session_id": session_id,
+            "conversation_id": conversation_id, "request_id": request_id,
+            "user_id": user_id,
+        }
+        if all_sessions:
+            return self.read_all_events(
+                limit, name=name, run_id=run_id, session_id=session_id,
+                conversation_id=conversation_id, request_id=request_id, user_id=user_id,
+            )
+        if self.per_session and not self.session_dir:
+            # 根目录日志器作为聚合视图：按 session 优先读专属目录，否则汇总全部
+            if session_id:
+                candidate = self.base_log_dir / safe_session_dir(session_id) / "agentic_events.jsonl"
+                return self._read_from_file(
+                    candidate if candidate.exists() else self.jsonl_path, limit, filters
+                )
+            return self.read_all_events(
+                limit, name=name, run_id=run_id, session_id=session_id,
+                conversation_id=conversation_id, request_id=request_id, user_id=user_id,
+            )
+        path = self.jsonl_path
+        if self.per_session and self.session_dir and session_id:
+            path = self.base_log_dir / safe_session_dir(session_id) / "agentic_events.jsonl"
+        return self._read_from_file(path, limit, filters)
+
+    def read_all_events(
+        self,
+        limit: int = 50,
+        *,
+        name: str | None = None,
+        run_id: str | None = None,
+        session_id: str | None = None,
+        conversation_id: str | None = None,
+        request_id: str | None = None,
+        user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """跨所有 session 文件夹汇总读取事件（按时间倒序取最近 limit 条）。"""
+        filters = {
+            "name": name, "run_id": run_id, "session_id": session_id,
+            "conversation_id": conversation_id, "request_id": request_id,
+            "user_id": user_id,
+        }
+        paths: list[Path] = []
+        if self.per_session:
+            for sid in self.list_sessions():
+                p = self.base_log_dir / sid / "agentic_events.jsonl"
+                if p.exists():
+                    paths.append(p)
+        base_file = self.base_log_dir / "agentic_events.jsonl"
+        if base_file.exists() and base_file not in paths:
+            paths.append(base_file)
+        if not paths:
+            return []
+        merged: list[dict[str, Any]] = []
+        for p in paths:
+            merged.extend(self._read_from_file(p, limit * 2, filters))
+        merged.sort(key=lambda e: e.get("ts", 0))
+        return merged[-limit:]
+
 
 def configure_logging(cfg: AgenticConfig | None = None, **kwargs: Any) -> EventLogger:
-    """初始化全局默认 EventLogger（幂等）。"""
+    """初始化全局默认 EventLogger（幂等）；支持 ``session_id`` 分会话目录。"""
     global _DEFAULT_EVENT_LOGGER
     with _DEFAULT_LOCK:
+        for old in _SESSION_LOGGERS.values():
+            old.close()
+        _SESSION_LOGGERS.clear()
+        if _DEFAULT_EVENT_LOGGER is not None:
+            _DEFAULT_EVENT_LOGGER.close()
         _DEFAULT_EVENT_LOGGER = EventLogger(cfg, **kwargs)
     return _DEFAULT_EVENT_LOGGER
 
@@ -314,6 +431,43 @@ def get_event_logger() -> EventLogger:
     global _DEFAULT_EVENT_LOGGER
     if _DEFAULT_EVENT_LOGGER is None:
         _DEFAULT_EVENT_LOGGER = EventLogger()
+    return _DEFAULT_EVENT_LOGGER
+
+
+def get_session_logger(
+    session_id: str, *, cfg: AgenticConfig | None = None, **kwargs: Any
+) -> EventLogger:
+    """获取/缓存指定 session 的日志器（写入 ``<log_dir>/<session_id>/``）。"""
+    base = cfg or get_event_logger().cfg
+    key = (
+        str(kwargs.get("log_dir") or base.log_dir),
+        safe_session_dir(session_id),
+        bool(kwargs.get("enabled", base.log_enabled)),
+        str(kwargs.get("log_level", base.log_level)),
+        bool(kwargs.get("json_format", base.log_json)),
+        bool(kwargs.get("console", base.log_console)),
+    )
+    with _DEFAULT_LOCK:
+        logger_obj = _SESSION_LOGGERS.get(key)
+        if logger_obj is None:
+            logger_obj = EventLogger(
+                cfg, session_id=session_id, per_session=kwargs.pop("per_session", True),
+                **kwargs,
+            )
+            _SESSION_LOGGERS[key] = logger_obj
+        return logger_obj
+
+
+def set_session_logger(
+    session_id: str | None, *, cfg: AgenticConfig | None = None, **kwargs: Any
+) -> EventLogger:
+    """切换全局默认日志器到指定 session 文件夹；``session_id=None`` 回到根目录。"""
+    global _DEFAULT_EVENT_LOGGER
+    with _DEFAULT_LOCK:
+        if session_id:
+            _DEFAULT_EVENT_LOGGER = get_session_logger(session_id, cfg=cfg, **kwargs)
+        else:
+            _DEFAULT_EVENT_LOGGER = EventLogger(cfg, **kwargs)
     return _DEFAULT_EVENT_LOGGER
 
 
@@ -327,15 +481,22 @@ def make_reporter(
     progress: Callable[[AgentEvent], None] | None = None,
     log_dir: str | Path | None = None,
     enabled: bool | None = None,
+    cfg: AgenticConfig | None = None,
 ) -> EventReporter:
-    """构造运行级 EventReporter；显式 enabled=False 时禁用日志落盘。"""
+    """构造运行级 EventReporter；默认按 session 分文件夹落盘，enabled=False 禁用落盘。"""
     event_logger = None
     if enabled is not False:
-        event_logger = (
-            EventLogger(log_dir=log_dir) if log_dir is not None else get_event_logger()
-        )
+        base_cfg = cfg or get_event_logger().cfg
+        if log_dir is not None:
+            event_logger = EventLogger(log_dir=log_dir, session_id=session_id, cfg=base_cfg)
+        elif session_id and base_cfg.log_per_session:
+            event_logger = get_session_logger(session_id, cfg=base_cfg)
+        else:
+            event_logger = get_event_logger()
         if enabled is True and not event_logger.enabled:
-            event_logger = EventLogger(log_dir=log_dir, enabled=True)
+            event_logger = EventLogger(
+                log_dir=log_dir, session_id=session_id, cfg=base_cfg, enabled=True
+            )
     return EventReporter(
         run_id=run_id, session_id=session_id, conversation_id=conversation_id,
         request_id=request_id, user_id=user_id,
