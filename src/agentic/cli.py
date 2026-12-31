@@ -41,7 +41,12 @@ from .observability import (
 from .permissions import ApprovalResult
 from .pipeline import AgenticPipeline
 from .sessions import SessionInfo, discover_sessions, find_session, recent_session_groups
-from .storage import LocalStore, TABLE_DOCS
+from .storage import (
+    LocalStore,
+    TABLE_DOCS,
+    format_init_summary,
+    init_databases,
+)
 from .tracing import LocalTraceStore, format_tree, serve_local_ui
 from .usage import load_all_usage, load_session_usage, summarize_usage, usage_path
 
@@ -235,6 +240,16 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_db_arg(s)
     s.add_argument("--conf", default=None, help="指定 conf.yaml 路径")
     s.add_argument("--connect", action="store_true", help="实际连接各 MCP Server 并列出注册后的 mcp_<tool> 工具")
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("init-db", help="初始化 SQLite 数据库（主库 + 追踪库，幂等；--reset 清空重建）")
+    _add_db_arg(s)
+    s.add_argument("--conf", default=None, help="指定 conf.yaml 路径")
+    s.add_argument("--dim", type=int, default=None, help="向量维度（默认读取配置 embed_dim）")
+    s.add_argument("--trace-db", default=None, help="覆盖 LangSmith 追踪库路径")
+    s.add_argument("--no-trace", action="store_true", help="不创建/升级追踪库")
+    s.add_argument("--retrieval-db", default=None, help="额外创建独立检索库（HybridStore 单库模式）")
+    s.add_argument("--reset", action="store_true", help="删除已有库文件（含 -wal/-shm）后重建，会清空数据")
     s.add_argument("--json", action="store_true")
 
     return p
@@ -435,6 +450,31 @@ def cmd_mcp(args: argparse.Namespace) -> None:
         print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
         return
     _print_mcp_summary(cfg, summary)
+
+
+def cmd_init_db(args: argparse.Namespace) -> None:
+    """显式初始化/升级 SQLite 库（幂等）；交互终端内禁止 --reset。"""
+    cfg = _cfg(args)
+    if getattr(args, "reset", False) and getattr(args, "_cfg_obj", None) is not None:
+        print(_color(
+            "[init-db] 交互终端内不支持 --reset（避免误删数据），请在命令行执行: "
+            ".venv/bin/python -m src.agentic.cli init-db --reset",
+            _Ansi.YELLOW,
+        ))
+        return
+    result = init_databases(
+        cfg,
+        dim=getattr(args, "dim", None),
+        trace_db_path=getattr(args, "trace_db", None),
+        with_trace=not getattr(args, "no_trace", False),
+        retrieval_db_path=getattr(args, "retrieval_db", None),
+        reset=bool(getattr(args, "reset", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    for line in format_init_summary(result):
+        print(line)
 
 
 def cmd_demo(args: argparse.Namespace) -> None:
@@ -855,7 +895,7 @@ COMMANDS: dict[str, Callable[[argparse.Namespace], None]] = {
     "benchmark": cmd_benchmark, "evaluate": cmd_evaluate,
     "model": cmd_model, "stat": cmd_stat,
     "sessions": cmd_sessions, "logs": cmd_logs, "traces": cmd_traces,
-    "mcp": cmd_mcp,
+    "mcp": cmd_mcp, "init-db": cmd_init_db,
 }
 
 _INTERACTIVE_HELP = """\
@@ -878,6 +918,7 @@ _INTERACTIVE_HELP = """\
   运维   /skills            列出可用 skills
          /tables            列出所有数据表
          /stats             查看库统计
+         /init-db           初始化/升级 SQLite 库（幂等；--reset 仅命令行可用）
          /mcp [--connect]   查看 MCP Server 配置 / 实际连接并列出 mcp_<tool> 工具
          /ingest <路径>     知识入库 [--mode --dept --hyde]
          /maintain          记忆整理 [--min-retrievability]

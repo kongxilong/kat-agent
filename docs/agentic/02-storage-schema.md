@@ -31,6 +31,39 @@
 
 运行 `python -m src.agentic.cli tables` 可在终端打印上述逐表说明；`TABLE_DOCS` 字典是单一事实来源。
 
+## 初始化 / 升级 / 重建数据库
+
+工程**没有**单独的 `.sql` 文件，建表 DDL 以各 Store 的 `CREATE TABLE IF NOT EXISTS` 与迁移逻辑为唯一事实来源；
+运行时会按配置路径自动建库（`LocalStore` → `data/agentic.sqlite`、`LocalTraceStore` → `data/logs/langsmith_traces.sqlite`），
+所以首次使用即使不执行任何建库命令也能直接运行。
+
+若希望在开始使用前显式把库建好（创建目录、建表、建索引、校验表结构），可使用以下任意一种入口，均**幂等**可重复执行：
+
+```bash
+# 1) 独立脚本（推荐首次拉取代码后执行；支持 --json / --dim / --db-path / --trace-db / --no-trace / --retrieval-db / --reset）
+.venv/bin/python scripts/init_db.py
+.venv/bin/python scripts/init_db.py --conf conf.yaml --json
+
+# 2) CLI 子命令（等价；--conf 指定配置文件）
+.venv/bin/python -m src.agentic.cli init-db
+.venv/bin/python -m src.agentic.cli init-db --db data/demo.sqlite --dim 512
+
+# 3) 交互终端内（不支持 --reset，避免会话中误删）
+/init-db
+```
+
+| 库 | 默认路径 | 说明 |
+|---|---|---|
+| 主库 `agentic` | `data/agentic.sqlite` | 业务表 + Redis mock 缓存表 + 检索底座表（`documents/chunks/chunks_fts/chunks_vec`） |
+| 追踪库 `traces` | `data/logs/langsmith_traces.sqlite`（`AGENTIC.langsmith.db_path`） | 本地 LangSmith 兼容 `runs` 表与索引 |
+| 独立检索库 `retrieval`（可选） | 由 `--retrieval-db PATH` 指定 | 仅 `HybridStore` 单库模式使用（`documents/chunks/chunks_fts/chunks_vec`） |
+
+注意：
+
+- 已有库不会被覆盖，重复执行只补建缺失的表/索引/列（幂等升级）；
+- 向量维度由 `AGENTIC.embed_dim`（默认 512）决定，已建库不会自动改维度，修改维度后需 `--reset` 重建；
+- `--reset` 会先删除库文件及其 `-wal / -shm / -journal` 侧车文件再重建，**会清空全部数据**；仅命令行脚本/子命令支持，交互终端内会被拒绝。
+
 ## 替换真实 Redis / MySQL
 
 `LocalStore` 封装了全部读写；把 `cache_*` 相关方法换成真实 Redis 客户端、把业务表方法换成 SQLAlchemy/MySQL 即可，上层模块无需改动。

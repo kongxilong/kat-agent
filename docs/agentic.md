@@ -9,10 +9,14 @@
 ```bash
 uv sync                                    # 或 pip install -e .（含 fastembed/sqlite-vec/jieba）
 cp conf.yaml.example conf.yaml             # 可选，按需填 LLM 与权限配置
+.venv/bin/python scripts/init_db.py        # 可选：显式初始化 SQLite 库（不执行也会在首次使用时自动建库）
 .venv/bin/python -m src.agentic.cli        # 不带子命令直接进入交互终端
 ```
 
 首次提问会下载本地 embedding 模型（`BAAI/bge-small-zh-v1.5`）并缓存，之后离线可用。
+数据库无需手工建表：运行时各 Store 会按配置路径自动建库；也可用 `scripts/init_db.py`（或
+`init-db` 子命令、交互 `/init-db`）提前初始化 `data/agentic.sqlite` 与 `data/logs/langsmith_traces.sqlite`，
+详见 [02 · 存储底座与表结构](agentic/02-storage-schema.md)。
 
 **启动时选择会话**：若本地已有历史会话，按「真实交互优先 + 时间倒序」分组展示「最近 3 次会话（上次对话优先）」与「其他最近 7 次会话」；直接回车即续接上次会话（第 1 条），输入 `n` 新建，或输入序号 / `session_id` / `conversation_id` 选择任意一条。
 
@@ -46,7 +50,7 @@ cp conf.yaml.example conf.yaml             # 可选，按需填 LLM 与权限配
 | 查询 | `/chat <问题>`、`/search`、`/logs` | 等价于直接提问、直接检索、查看运行日志（`/logs --io` 完整 LLM/工具入参与响应；`/logs --db-log` SQLite 查询前参数与返回结果） |
 | 可观测 | `/traces` | 本地 Run 树；`/traces --serve` 打开本地 Web UI（127.0.0.1:1985） |
 | 权限 | `/permissions [mode\|allow\|ask\|deny\|test\|reset]` | 查看/切换权限模式与工具组 |
-| 运维 | `/help`、`/skills`、`/tables`、`/stats`、`/ingest`、`/maintain`、`/demo` | 帮助、技能与表结构、入库、记忆整理、演示 |
+| 运维 | `/help`、`/skills`、`/tables`、`/stats`、`/init-db`、`/ingest`、`/maintain`、`/demo` | 帮助、技能与表结构、初始化库、入库、记忆整理、演示 |
 | 评测 | `/benchmark`、`/evaluate` | BEIR 基准、RAG 评测 |
 
 完整示例：
@@ -103,6 +107,7 @@ with LocalStore(cfg.db_path, dim=cfg.embed_dim) as store:
 ## 5. 脚本化子命令
 
 ```bash
+.venv/bin/python -m src.agentic.cli init-db
 .venv/bin/python -m src.agentic.cli demo
 .venv/bin/python -m src.agentic.cli chat "年假怎么申请？" --conversation-id c1 --user-id u1
 .venv/bin/python -m src.agentic.cli ingest my_docs.jsonl --mode incremental

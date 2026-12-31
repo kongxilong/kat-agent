@@ -59,7 +59,18 @@ AGENTIC:
 
 Leave it unset to use the offline `MockChatModel` and try every command without a key.
 
-### 3. Launch the interactive terminal
+### 3. (Optional) Initialize SQLite databases
+
+Schemas are created automatically on first use; to create them explicitly up front (idempotent):
+
+```bash
+.venv/bin/python scripts/init_db.py          # data/agentic.sqlite + data/logs/langsmith_traces.sqlite
+.venv/bin/python scripts/init_db.py --json   # JSON output; --reset drops & rebuilds, --retrieval-db adds a standalone retrieval DB
+```
+
+Also available as `python -m src.agentic.cli init-db` or `/init-db` inside the interactive terminal.
+
+### 4. Launch the interactive terminal
 
 ```bash
 .venv/bin/python -m src.agentic.cli
@@ -78,7 +89,7 @@ If past sessions exist, pick an index or `session_id` to resume, or press Enter 
 >>> exit                         # or quit / /exit
 ```
 
-### 4. Scripted commands (optional)
+### 5. Scripted commands (optional)
 
 ```bash
 .venv/bin/python -m src.agentic.cli demo

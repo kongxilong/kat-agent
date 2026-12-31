@@ -6,6 +6,11 @@
 交互终端支持 `/cmd` 的 Tab 补全、`↑/↓` 历史与退格编辑，并兼容 macOS 自带的 libedit 与 GNU readline。
 
 ```bash
+# 初始化 SQLite 数据库（主库 + 追踪库，幂等；--reset 会清空重建）
+.venv/bin/python scripts/init_db.py
+.venv/bin/python -m src.agentic.cli init-db
+.venv/bin/python -m src.agentic.cli init-db --db data/demo.sqlite --dim 512 --json
+
 # 一键演示：入库 + 闲聊/问答/多轮改写/缓存命中/转人工/订单查询
 .venv/bin/python -m src.agentic.cli demo
 

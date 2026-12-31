@@ -59,7 +59,18 @@ AGENTIC:
 
 不填则自动使用离线 `MockChatModel`，可直接体验全部命令。
 
-### 3. 启动交互终端
+### 3. （可选）初始化 SQLite 数据库
+
+建表 DDL 内置于各 Store，运行时首次使用会自动建库；若想在启动前显式建好（幂等，可重复执行）：
+
+```bash
+.venv/bin/python scripts/init_db.py          # 主库 data/agentic.sqlite + 追踪库 data/logs/langsmith_traces.sqlite
+.venv/bin/python scripts/init_db.py --json   # JSON 输出结果；--reset 清空重建，--retrieval-db 额外建独立检索库
+```
+
+也可用 `python -m src.agentic.cli init-db` 或交互终端 `/init-db`。详见 [存储表结构与初始化](docs/agentic/02-storage-schema.md)。
+
+### 4. 启动交互终端
 
 ```bash
 .venv/bin/python -m src.agentic.cli
@@ -78,7 +89,7 @@ AGENTIC:
 >>> exit                         # 或 quit / /exit
 ```
 
-### 4. 脚本化调用（可选）
+### 5. 脚本化调用（可选）
 
 ```bash
 .venv/bin/python -m src.agentic.cli demo
