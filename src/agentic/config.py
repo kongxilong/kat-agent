@@ -183,7 +183,7 @@ class AgenticConfig:
 
     # Harness
     max_steps: int = 8
-    top_k_skills: int = 3
+    top_k_skills: int = 3  # 兼容保留：渐进式披露后技能目录全量展示，正文由 load_skill 按需加载
     top_k_memories: int = 5
     tool_retry_max: int = 3
     tool_retry_backoff: float = 0.5

@@ -52,13 +52,13 @@
 - LLM 主备 fallback + 重试次数；调用前/每轮调用后 token 窗口检测、tool 输出预览、历史截断与早期轮次摘要。
 - `ToolRegistry` 经 `StructuredTool` 适配为 `ParallelToolNode`（并发执行、按 LLM 输出顺序组装 ToolMessage），保留参数校验、超时与指数退避重试、`tool_audit`；本地 Tool 与 MCP Tool 统一契约。
 - 执行前权限校验（`permissions.py`）：模式 + allow/ask/deny 规则 + CLI 审批闭环，不重跑。
-- 动态 Top-K 筛选 Memory / Skills / Tools；每轮 LLM 调用后检测 Ctrl+C 终止信号；支持 `checkpointer` + `thread_id` 状态持久化与 `build_graph()` 原生调用。
+- 渐进式上下文披露：System Prompt 常驻技能目录（name + description），技能正文与长期记忆分别由 `load_skill` / `recall_memory` 工具按需加载并以 `<system-reminder>` user 消息注入当前轮；每轮 LLM 调用后检测 Ctrl+C 终止信号；支持 `checkpointer` + `thread_id` 状态持久化与 `build_graph()` 原生调用。
 
 ### 3. 记忆系统与上下文管理（`memory/`）
 
 - 短期记忆 = `turns` 表最近 N 轮；长期记忆 = `memories` 表。
 - 长期记忆召回先做相关性打分/精排：`0.75 * 语义向量相似度 + 0.25 * 词面覆盖度`（模型不可用时退词面），低于 `memory_min_relevance`（默认 0.5）的记忆直接过滤，不再按重要度硬塞；被选入 Prompt 的记忆 `cited_count + 1` 并刷新 `last_cited_at`。
-- Prompt 分层：System Prompt 只放角色设定与通用约束；`<user_memory>` / `<skills>` 等动态上下文放进 user 消息，并紧跟 system prompt、位于所有历史用户消息之前（单条 user 消息时与最新 query 合并为 `用户最新query: ...`；存在多条 user 消息时顺序为 `system -> 上下文 user -> 历史消息 -> 最新 user`）。工具不使用文本块，统一通过 OpenAI 协议顶层 `tools` 字段（`ChatOpenAI.bind_tools` 的 `type=function` + `name/description/parameters`）传给模型。
+- Prompt 分层（Claude 渐进式披露）：消息顺序固定为 `system -> 历史消息（真实 user/assistant 交替）-> 最新 user`。System Prompt 由「角色设定 + 可用技能目录（仅 name/description）+ 长期记忆工具提示」组成且保持稳定，便于命中服务端前缀缓存；技能正文不再每轮内联，模型判断需要时调用 `load_skill`，Harness 将 SKILL.md 全文以 `<system-reminder><skills>...</skills></system-reminder>` user 消息注入当前轮（`role=tool` 只返回确认）；长期记忆不预先召回，模型调用 `recall_memory` 按需检索，召回结果以 `<system-reminder><user_memory>...</user_memory></system-reminder>` 注入，且只对实际注入的记忆 `cited_count + 1`；同一 Run 内已加载技能/已注入记忆不重复注入。工具统一通过 OpenAI 协议顶层 `tools` 字段（`ChatOpenAI.bind_tools` 的 `type=function` + `name/description/parameters`）传给模型。
 - 写入策略：只有 `AgenticPipeline.handle()` 在一轮问题得到最终答案后统一写记忆——`store.add_exchange()` 单事务按 `user -> assistant` 顺序写入完整轮次（QA/闲聊/缓存命中/转人工一致）；多轮改写、模型摘要、意图路由与 Harness 工具循环等中间环节不写 `turns`；中断回答在 assistant `meta_json` 标记 `interrupted=true`；运行异常则不落库。
 - 转人工工单独立落 `handoff_tickets` 表（`reason` 区分意图转人工/模型调用工具），不复用 `turns`。
 - 艾宾浩斯：`R = (1 + t/S)^-1`，复习提升稳定性 `S`；`maintain` 定期衰减、淘汰低可提取度/超期记忆并清理过期缓存。

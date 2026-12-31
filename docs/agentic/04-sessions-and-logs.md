@@ -109,8 +109,9 @@ token 优先取 API 返回的精确 `usage_metadata` / `token_usage`，缺失时
 
 | `kind` | 内容 |
 | --- | --- |
-| `agent_input` | 本次 Agent 运行的 query、召回的完整初始 `messages`（system prompt + skills + memories + history + query）、`tool_schemas`、Top-K 技能/工具/记忆与预算 |
-| `llm_input` | 每次模型调用前的完整 `messages`（含前序 assistant `tool_calls` 与 `tool` 观测）、工具 schema、模型参数 |
+| `agent_input` | 本次 Agent 运行的 query、初始 `messages`（system prompt 含技能目录 + history + 最新 query）、`tool_schemas`（含 `load_skill`/`recall_memory`）、预算与权限模式 |
+| `llm_input` | 每次模型调用前的完整 `messages`（含前序 assistant `tool_calls`、`tool` 观测与 `<system-reminder>` 注入）与工具 schema |
+| `context_injected` | 渐进式披露注入记录：本批 `load_skill` / `recall_memory` 产生的 system-reminder 内容与字符数 |
 | `llm_output` | 模型完整响应：`content / tool_calls / usage / latency_ms` |
 | `llm_error` | 模型调用异常（含 `error_type`） |
 | `tool_batch_before` / `tool_batch_after` | 工具批次入参（`tool_call_id`、工具名与参数）及执行结果映射 |

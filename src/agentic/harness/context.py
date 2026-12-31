@@ -28,6 +28,7 @@ from ..config import AgenticConfig
 from ..io_log import io_context
 from ..llm import ChatModel, create_chat_model
 from ..observability import emit
+from .disclosure import is_system_reminder_text
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +80,11 @@ class ContextResult:
 
 
 def _split_turns(messages: list[BaseMessage]) -> tuple[list[BaseMessage], list[list[BaseMessage]]]:
-    """拆出固定前缀（system 等）与按 HumanMessage 划分的对话轮次。"""
+    """拆分固定前缀（system 等）与按 HumanMessage 划分的对话轮次。
+
+    以 ``<system-reminder>`` 开头的 HumanMessage 是 harness 在 ReAct 过程中注入的
+    按需上下文（技能全文 / 召回记忆），属于当前轮次的延续，不另起一轮。
+    """
     prefix: list[BaseMessage] = []
     turns: list[list[BaseMessage]] = []
     idx = 0
@@ -87,7 +92,11 @@ def _split_turns(messages: list[BaseMessage]) -> tuple[list[BaseMessage], list[l
         prefix.append(messages[idx])
         idx += 1
     for msg in messages[idx:]:
-        if isinstance(msg, HumanMessage) or not turns:
+        is_new_turn = bool(
+            isinstance(msg, HumanMessage)
+            and not is_system_reminder_text(getattr(msg, "content", ""))
+        )
+        if is_new_turn or not turns:
             turns.append([msg])
         else:
             turns[-1].append(msg)

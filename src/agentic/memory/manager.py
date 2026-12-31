@@ -241,15 +241,23 @@ class MemoryManager:
         user_id: str = "default",
         current_query: str = "",
         budget_chars: int | None = None,
+        include_memories: bool = True,
     ) -> dict[str, Any]:
-        """返回经过预算控制的 {history, memories, summary, strategy}。"""
+        """返回经过预算控制的 {history, memories, summary, strategy}。
+
+        ``include_memories=False`` 时不预先召回长期记忆（渐进式披露模式下由模型通过
+        ``recall_memory`` 工具按需检索），仅做短期历史与摘要预算控制。
+        """
         budget = budget_chars or self.cfg.context_token_budget * 2  # 中文字符≈0.5 token 粗估
         turns = self.store.get_turns(conversation_id)
-        mems = self.recall(
-            user_id,
-            top_k=self.cfg.top_k_memories,
-            query=current_query,
-            mark_cited=False,
+        mems = (
+            self.recall(
+                user_id,
+                top_k=self.cfg.top_k_memories,
+                query=current_query,
+                mark_cited=False,
+            )
+            if include_memories else []
         )
         history = [{"role": t["role"], "content": t["content"]} for t in turns]
 

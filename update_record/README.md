@@ -21,3 +21,4 @@
 | [0.1.0.15](0.1.0.15/UPDATE.md) | 2026-12-31 | 工具描述与入参 Schema 补全：参数推断支持 docstring/Annotated/Literal/容器，OpenAI tools 协议携带完整 description+parameters，`<tools>` 文本块同步展示描述与参数说明 |
 | [0.1.0.16](0.1.0.16/UPDATE.md) | 2026-12-31 | tools 统一走 OpenAI 顶层 `tools` 协议字段，移除 user 消息中的 `<tools>` 文本块，避免重复注入 |
 | [0.1.0.17](0.1.0.17/UPDATE.md) | 2026-12-31 | `/traces --serve` 加载优化：递归 CTE 替代逐棵树全表扫描、默认加载 5 个请求；UI 完整展示全部 ID，不截断 |
+| [0.1.0.18](0.1.0.18/UPDATE.md) | 2026-12-31 | 对齐 Claude 渐进式披露：System 仅放技能目录，技能正文/长期记忆改由 `load_skill`/`recall_memory` 工具按需加载并以 `<system-reminder>` 注入当前轮；消息顺序恢复 `system -> 历史 -> 最新 user` |

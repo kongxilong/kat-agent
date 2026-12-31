@@ -18,7 +18,9 @@ tools: [knowledge_search, crag_reflect]
 1. 先调用 knowledge_search 检索知识库...
 ```
 
-`AgentRuntime` 会按关键词/描述匹配度动态加载 Top-K（`top_k_skills`）个 skills，并把声明的 tools 一并绑定给 LLM。示例见 `example/agentic/skills/`。
+`AgentRuntime` 采用 Claude Code 风格的**渐进式披露**：所有技能的 `name + description` 只作为目录写入 System Prompt（`top_k_skills` 不再用于预选正文），技能声明的 tools 一并绑定给 LLM；当模型判断需要某技能时调用 `load_skill` 工具，Harness 才把该技能 `SKILL.md` 全文以 `<system-reminder><skills>...</skills></system-reminder>` 注入当前轮 user 消息。示例见 `example/agentic/skills/`。
+
+长期记忆同理：不再每轮预召回塞进上下文，模型需要时调用 `recall_memory`（由 `run(..., memory_recall=...)` 注入检索回调），召回结果以 `<system-reminder><user_memory>...</user_memory></system-reminder>` 注入，并沿用相关性过滤与引用计数。调用方显式传入 `run(memories=...)` 的旧方式仍兼容：会以 `<system-reminder>` 包裹后附加在最新 user 消息中。
 
 ## 添加本地 Tool
 
@@ -92,7 +94,7 @@ resp = pipe.handle("年假怎么申请？", session_id="s1", on_token=lambda del
 |---|---|---|
 | LLM 主备 fallback | `FallbackChatModel` 按 `fallback_retries` 轮循环尝试主模型与 `fallback_model` / `fallbacks`，任意调用失败时指数退避后切换 backup | `LLM.fallback_model`、`LLM.fallbacks`、`LLM.fallback_retries`、`LLM.retry_backoff` |
 | token 窗口检测 | 调用前 `ContextManager.fit()`；每轮 LLM 调用后再检测 `is_over_window()`，超出则 `fit(force_summary=True)` 启用历史摘要 | `token_window`、`model_token_windows`、`context_check_after_llm` |
-| 上下文压缩 | ① 较早轮次 tool 输出仅保留预览（默认 2000 字符）；② 超 `context_recent_turns` 的历史截断；③ 对早期 `context_summary_trigger_turns` 轮摘要；System Prompt 仅保留角色约束，动态记忆/技能/query 放在 user 消息的 `<user_memory>` / `<skills>` 标签块中，且上下文块紧跟 system prompt、位于所有历史消息之前；工具列表不写进 user 消息 | `context_tool_preview_chars`、`context_preview_after_turns`、`context_recent_turns`、`context_summary_trigger_turns`、`context_summary_enabled` |
+| 上下文压缩 | ① 较早轮次 tool 输出仅保留预览（默认 2000 字符）；② 超 `context_recent_turns` 的历史截断；③ 对早期 `context_summary_trigger_turns` 轮摘要；消息顺序为 `system（角色+技能目录+记忆提示）-> 历史消息 -> 最新 user`，技能正文/召回记忆在 ReAct 过程中以 `<system-reminder>` user 消息注入当前轮（不另起对话轮次）；工具列表不写进 user 消息 | `context_tool_preview_chars`、`context_preview_after_turns`、`context_recent_turns`、`context_summary_trigger_turns`、`context_summary_enabled` |
 | 长期记忆精排与引用 | 召回时对候选记忆做语义向量 + 词面覆盖度混合打分，过滤低于 `memory_min_relevance` 的无关记忆；最终进入 Prompt 的记忆 `cited_count + 1` 并刷新 `last_cited_at` | `memory_min_relevance`、`top_k_memories`、`memory_retention_days` |
 | tool 超时与重试 | `ToolRegistry._invoke_with_timeout` 单次调用超时，触发 `call()` 的指数退避重试并写 `tool_audit` | `tool_timeout`、`tool_retry_max`、`tool_retry_backoff` |
 | 工具描述与入参 Schema | `ToolRegistry.register(fn=...)` 通过 `_infer_schema()` 从函数签名、类型注解（Annotated/Optional/Literal/list 等）与 docstring `Args:` 生成 JSON Schema；`ChatOpenAI.bind_tools(schemas)` 按 OpenAI 协议拼为请求顶层 `tools[].function.{name,description,parameters}` 传给模型（不写入 system/user 消息），同时 `agent_io.jsonl` 的 `llm_input.tool_schemas` 落盘 | — |

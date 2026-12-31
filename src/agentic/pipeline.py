@@ -269,20 +269,43 @@ class AgenticPipeline:
                     conversation_id,
                     user_id=user_id,
                     current_query=decision.rewritten_query or query,
+                    include_memories=False,
                 )
                 rep.emit(
                     "memory_context",
                     message="加载分层记忆与上下文",
                     history_turns=len(ctx["history"]),
-                    memories=len(ctx["memories"]),
-                    memory_ids=[str(m.get("memory_id", "")) for m in ctx["memories"]],
-                    memory_scores=[m.get("relevance") for m in ctx["memories"]],
+                    memories=0,
+                    memory_mode="on_demand",
                     summary=preview(ctx["summary"]),
                 )
+
+                # 渐进式披露：长期记忆由模型调用 recall_memory 按需检索，
+                # 同一 Run 内已计过引用的记忆不重复累加。
+                cited_memory_ids: set[str] = set()
+
+                def _recall_memory(q: str, top_k: int) -> list[dict[str, Any]]:
+                    mems = self.memory.recall(
+                        user_id,
+                        query=q,
+                        top_k=top_k or self.cfg.top_k_memories,
+                        mark_cited=False,
+                    )
+                    fresh = [
+                        m for m in mems
+                        if str(m.get("memory_id") or "") not in cited_memory_ids
+                    ]
+                    if fresh:
+                        self.memory.mark_cited(fresh)
+                        cited_memory_ids.update(
+                            str(m.get("memory_id") or "") for m in fresh
+                        )
+                    return mems
+
                 run = self.runtime.run(
                     decision.rewritten_query,
                     history=ctx["history"],
-                    memories=ctx["memories"],
+                    memory_recall=_recall_memory,
                     reporter=rep,
                     on_token=on_token,
                     base_prompt=(

@@ -24,6 +24,7 @@ import contextlib
 import contextvars
 import json
 import logging
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -69,8 +70,21 @@ from ..io_log import io_context, record_io
 from ..permissions import ApprovalHandler, PermissionConfig, PermissionManager
 from ..tracing import LangSmithTraceCallback, build_callbacks
 from .context import ContextManager, ContextResult, count_messages_tokens
+from .disclosure import (
+    HARNESS_TOOL_NAMES,
+    LOAD_SKILL_TOOL,
+    RECALL_MEMORY_TOOL,
+    build_memory_hint,
+    build_skill_catalog,
+    format_memory_block,
+    format_skill_block,
+    harness_tool_schemas,
+    load_skill_schema,
+    recall_memory_schema,
+    wrap_system_reminder,
+)
 from .interrupt import InterruptController
-from .skills import Skill, select_top_k
+from .skills import Skill
 from .tools import ToolRegistry, make_tool_result
 
 logger = logging.getLogger(__name__)
@@ -380,40 +394,49 @@ class AgentRuntime:
         """当前生效的备用模型名；未配置时为空字符串。"""
         return str(getattr(self.fallback_model, "model_name", "") or "")
 
-    def build_system_prompt(self, base_prompt: str = "") -> str:
-        """System Prompt 只保留角色设定与通用约束。
+    def build_system_prompt(
+        self,
+        base_prompt: str = "",
+        *,
+        skills: Iterable[Skill] | None = None,
+        memory_available: bool = False,
+    ) -> str:
+        """System Prompt = 角色设定 + 稳定能力目录（Claude 渐进式披露的 Level 1）。
 
-        记忆 / 技能 / 工具 / 用户问题全部改为放进 user 消息，避免把动态上下文
-        混入 system prompt 导致模型把背景资料当成长期规则。
+        - 角色设定与通用约束来自 ``base_prompt``；
+        - 技能只注入 ``name + description`` 目录，正文由 ``load_skill`` 工具按需加载；
+        - 长期记忆不预注入，只提示 ``recall_memory`` 工具可用。
+
+        由于目录内容在一次会话中保持稳定，``system + tools + 历史`` 可命中
+        服务端前缀缓存。
         """
-        return base_prompt or "你是一个可靠、简洁的 AI 助手，基于给定信息与工具回答用户问题。"
+        base = base_prompt or "你是一个可靠、简洁的 AI 助手，基于给定信息与工具回答用户问题。"
+        catalog = list(skills) if skills is not None else list(self.skills)
+        parts = [base]
+        skill_block = build_skill_catalog(catalog)
+        if skill_block:
+            parts.append(skill_block)
+        if memory_available:
+            parts.append(build_memory_hint())
+        return "\n\n".join(parts)
 
     def build_context_blocks(
         self,
-        skills: list[Skill],
-        memories: list[dict[str, Any]],
+        skills: list[Skill] | None,
+        memories: list[dict[str, Any]] | None,
         tool_names: list[str] | None = None,
     ) -> list[str]:
-        """把动态上下文组装为带标签的 user 消息片段。
+        """渲染需要预先注入的上下文标签块。
 
-        只包含 ``<user_memory>`` 与 ``<skills>``；工具列表与入参 Schema 统一走
-        OpenAI 协议顶层 ``tools`` 字段（``ChatOpenAI.bind_tools(schemas)``），
-        不再重复写进 user 消息。``tool_names`` 参数仅为兼容旧调用保留。
+        技能正文已改为通过 ``load_skill`` 按需加载，此处仅保留调用方显式传入的
+        ``memories``（兼容旧 API 的预召回场景），渲染为 ``<user_memory>``；
+        ``skills`` / ``tool_names`` 参数仅为兼容旧调用保留。
         """
-        _ = tool_names
+        _ = (skills, tool_names)
         blocks: list[str] = []
-        if memories:
-            lines = [
-                f"- [{m.get('kind', 'memory')}] {str(m.get('content', '')).strip()}"
-                for m in memories
-                if str(m.get("content", "")).strip()
-            ]
-            if lines:
-                blocks.append("<user_memory>\n" + "\n".join(lines) + "\n</user_memory>")
-        if skills:
-            skill_blocks = [f"### {s.name}\n{s.content}" for s in skills if s.content]
-            if skill_blocks:
-                blocks.append("<skills>\n" + "\n\n".join(skill_blocks) + "\n</skills>")
+        mem_block = format_memory_block(memories or [])
+        if mem_block:
+            blocks.append(mem_block)
         return blocks
 
     def _build_messages(
@@ -425,35 +448,37 @@ class AgentRuntime:
         memories: list[dict[str, Any]],
         tool_names: list[str],
         base_prompt: str = "",
+        memory_available: bool = False,
     ) -> list[dict[str, Any]]:
-        """组装模型入参：system 只放角色；记忆/技能/最新问题放 user 消息，工具走 OpenAI tools 协议。
+        """组装模型入参：消息顺序固定为 ``system -> 历史消息 -> 最新 user``。
 
-        消息顺序固定为 ``system -> [上下文 user] -> 历史消息 -> 最新 user``：
-
-        - 仅一条 user 消息（无历史 user 轮次）：把上下文标签与最新 query 合并到同一条
-          user 消息，末尾使用 ``用户最新query: ...``；
-        - 多条 user 消息（已有历史 user 轮次）：带标签的上下文仍紧跟 system prompt、
-          放在所有历史消息之前，随后才是历史消息与用户最新的输入。
+        - System Prompt 携带角色约束与技能目录（name + description），保持稳定；
+        - 历史消息保持真实 user/assistant 交替，不再插入伪造的上下文 user 轮次；
+        - 仅当调用方显式传入预召回 ``memories`` 时，用 ``<system-reminder>`` 包裹
+          ``<user_memory>`` 追加到最新 user 消息的 ``用户最新query`` 之前；
+        - 技能正文与按需记忆由 ``load_skill`` / ``recall_memory`` 工具在执行期以
+          ``<system-reminder>`` user 消息动态注入当前轮。
         """
+        _ = tool_names
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self.build_system_prompt(base_prompt)}
+            {
+                "role": "system",
+                "content": self.build_system_prompt(
+                    base_prompt, skills=skills, memory_available=memory_available
+                ),
+            }
         ]
         hist = [
             {"role": h.get("role", "user"), "content": h.get("content", "")}
             for h in list(history or [])[-10:]
         ]
+        messages.extend(hist)
         blocks = self.build_context_blocks(skills, memories, tool_names)
-        has_history_user = any(h.get("role") == "user" for h in hist)
-        if blocks and has_history_user:
-            # 上下文紧跟 system、位于所有历史消息之前
-            messages.append({"role": "user", "content": "\n\n".join(blocks)})
-            messages.extend(hist)
-            messages.append({"role": "user", "content": query})
-        elif blocks:
-            content = "\n\n".join(blocks + [f"用户最新query: {query}"])
+        if blocks:
+            reminder = wrap_system_reminder(blocks)
+            content = reminder + f"\n\n用户最新query: {query}"
             messages.append({"role": "user", "content": content})
         else:
-            messages.extend(hist)
             messages.append({"role": "user", "content": query})
         return messages
 
@@ -469,16 +494,212 @@ class AgentRuntime:
         _ = (query, skills, memories, tool_names)
         return self.build_system_prompt(base_prompt)
 
-    def _to_langchain_tools(self, names: list[str]) -> list[StructuredTool]:
+    @staticmethod
+    def _drain_disclosure_stash(
+        pending: list[dict[str, Any]], stash: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """按 LLM 输出顺序取出本批工具调用产生的上下文注入项并清空 stash。
+
+        并行工具线程写入顺序不确定，这里按 ``pending`` 中的工具名 + 参数匹配排序，
+        尽量保证注入顺序与模型调用顺序一致。
+        """
+        if not stash:
+            return []
+        remaining = list(stash)
+        ordered: list[dict[str, Any]] = []
+        for call in pending:
+            if call.get("name") not in HARNESS_TOOL_NAMES:
+                continue
+            key = json.dumps(call.get("arguments") or {}, sort_keys=True, ensure_ascii=False, default=str)
+            for item in remaining:
+                if item.get("tool") != call.get("name"):
+                    continue
+                item_key = json.dumps(
+                    item.get("args") or {}, sort_keys=True, ensure_ascii=False, default=str
+                )
+                if item_key == key:
+                    ordered.append(item)
+                    remaining.remove(item)
+                    break
+        ordered.extend(remaining)
+        stash.clear()
+        return ordered
+
+    @staticmethod
+    def _render_disclosure_reminder(items: list[dict[str, Any]]) -> str:
+        """把技能全文 / 召回记忆渲染为单条 ``<system-reminder>`` 注入内容。"""
+        blocks: list[str] = []
+        for item in items:
+            kind = item.get("kind")
+            block = str(item.get("block", "")).strip()
+            if not block:
+                continue
+            if kind == "skill":
+                name = str(item.get("name", "")).strip()
+                blocks.append(
+                    f"以下为已通过 load_skill 加载的技能 `{name}` 全文，请严格遵循其中说明：\n{block}"
+                )
+            elif kind == "memory":
+                blocks.append(
+                    "以下为通过 recall_memory 按需召回的长期记忆（仅在与当前请求相关时使用，"
+                    f"无关内容请忽略）：\n{block}"
+                )
+        return wrap_system_reminder(blocks)
+
+    def _new_disclosure_state(
+        self,
+        skills_catalog: Iterable[Skill] | None = None,
+        memory_recall: Callable[[str, int], list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        """一次 Run 内的渐进式披露状态（加载过的技能、已注入的记忆）。"""
+        catalog = list(skills_catalog) if skills_catalog is not None else list(self.skills)
+        return {
+            "skill_pool": catalog,
+            "memory_recall": memory_recall,
+            "loaded_skills": [],
+            "loaded_skill_set": set(),
+            "recalled_memory_ids": [],
+            "recalled_memory_set": set(),
+            "lock": threading.Lock(),
+        }
+
+    def _make_harness_tool(
+        self, name: str, disclosure: dict[str, Any], stash: list[dict[str, Any]]
+    ) -> StructuredTool:
+        """构造内部按需披露工具（load_skill / recall_memory）。"""
+        schema = load_skill_schema() if name == LOAD_SKILL_TOOL else recall_memory_schema()
+
+        def _call(**kwargs: Any) -> str:
+            return self._run_harness_tool(name, kwargs, disclosure, stash)
+
+        return StructuredTool.from_function(
+            func=_call,
+            name=schema["name"],
+            description=schema["description"],
+            args_schema=schema["parameters"] or {"type": "object", "properties": {}},
+        )
+
+    def _run_harness_tool(
+        self,
+        name: str,
+        kwargs: dict[str, Any],
+        disclosure: dict[str, Any],
+        stash: list[dict[str, Any]],
+    ) -> str:
+        """执行内部披露工具：工具结果只返回确认信息，全文放入 stash 由 call_tools 注入。
+
+        避免同一份技能正文/记忆既出现在 ``role=tool`` 又出现在 system-reminder 中
+        造成重复 token；真正加载与去重都在当前 Run 内完成。
+        """
+        lock = disclosure.get("lock") or threading.Lock()
+        if name == LOAD_SKILL_TOOL:
+            skill_name = str(kwargs.get("name") or "").strip()
+            pool = {s.name: s for s in disclosure.get("skill_pool") or []}
+            skill = pool.get(skill_name)
+            if skill is None:
+                available = ", ".join(sorted(pool)) or "（当前无可用技能）"
+                return make_tool_result({
+                    "ok": False, "error": "unknown_skill",
+                    "message": f"未找到技能 {skill_name!r}，可用技能：{available}",
+                })
+            with lock:
+                if skill.name in disclosure["loaded_skill_set"]:
+                    return make_tool_result({
+                        "ok": True, "skill": skill.name, "status": "already_loaded",
+                        "message": "该技能全文已在当前任务中加载，无需重复加载。",
+                    })
+                disclosure["loaded_skill_set"].add(skill.name)
+                disclosure["loaded_skills"].append(skill.name)
+            block = format_skill_block(skill)
+            stash.append({
+                "tool": name, "args": dict(kwargs), "kind": "skill",
+                "name": skill.name, "block": block,
+            })
+            return make_tool_result({
+                "ok": True, "skill": skill.name, "status": "loaded",
+                "message": "技能全文已通过 system-reminder 注入后续消息，请严格按其中说明执行。",
+            })
+
+        if name == RECALL_MEMORY_TOOL:
+            cb = disclosure.get("memory_recall")
+            if cb is None:
+                return make_tool_result({
+                    "ok": False, "error": "memory_unavailable",
+                    "message": "当前未启用长期记忆检索。",
+                })
+            query = str(kwargs.get("query") or "").strip()
+            if not query:
+                return make_tool_result({
+                    "ok": False, "error": "missing_query",
+                    "message": "recall_memory 需要非空的 query 参数。",
+                })
+            raw_top_k = kwargs.get("top_k")
+            try:
+                top_k = int(raw_top_k) if raw_top_k else int(self.cfg.top_k_memories)
+            except (TypeError, ValueError):
+                top_k = int(self.cfg.top_k_memories)
+            top_k = max(1, min(top_k, 10))
+            try:
+                memories = list(cb(query, top_k) or [])
+            except Exception as exc:  # noqa: BLE001 - 记忆检索失败返回可读错误
+                logger.warning("recall_memory failed: %s", exc)
+                return make_tool_result({
+                    "ok": False, "error": "recall_failed",
+                    "message": f"长期记忆检索失败：{exc}",
+                })
+            added: list[dict[str, Any]] = []
+            with lock:
+                for m in memories:
+                    mid = str(m.get("memory_id") or "")
+                    if mid and mid in disclosure["recalled_memory_set"]:
+                        continue
+                    if mid:
+                        disclosure["recalled_memory_set"].add(mid)
+                        disclosure["recalled_memory_ids"].append(mid)
+                    added.append(m)
+            block = format_memory_block(added)
+            if not block:
+                return make_tool_result({
+                    "ok": True, "count": 0,
+                    "message": "未检索到新的相关长期记忆。",
+                })
+            stash.append({
+                "tool": name, "args": dict(kwargs), "kind": "memory",
+                "count": len(added), "block": block,
+            })
+            return make_tool_result({
+                "ok": True, "count": len(added),
+                "message": "相关长期记忆已通过 system-reminder 注入后续消息，仅使用与当前请求相关的内容。",
+            })
+
+        return make_tool_result({
+            "ok": False, "error": "unknown_harness_tool", "message": str(name),
+        })
+
+    def _to_langchain_tools(
+        self,
+        names: list[str],
+        *,
+        disclosure: dict[str, Any] | None = None,
+        stash: list[dict[str, Any]] | None = None,
+    ) -> list[StructuredTool]:
         """把 ToolRegistry 的 ToolSpec 适配为 LangChain StructuredTool。
 
         执行前先经 PermissionManager.check 校验/审批；通过后走 ToolRegistry.call，
         完整保留参数校验、超时、指数退避重试与 tool_audit；ToolNode 只负责并发调度
         与 ToolMessage 封装。拒绝时返回可读的 permission_denied 结果，让 LLM 在
         当前闭环内继续推理，而不是中断或从头重跑。
+
+        ``load_skill`` / ``recall_memory`` 属于只读的内部披露工具，直接由 Harness
+        执行并绕过权限审批，结果通过 system-reminder 注入。
         """
         tools: list[StructuredTool] = []
+        disc = disclosure if disclosure is not None else self._new_disclosure_state()
+        box = stash if stash is not None else []
         for name in names:
+            if name in HARNESS_TOOL_NAMES:
+                tools.append(self._make_harness_tool(name, disc, box))
+                continue
             spec = self.registry.get(name)
             if spec is None:
                 continue
@@ -516,29 +737,48 @@ class AgentRuntime:
         tool_names: Iterable[str] | None,
         max_steps: int | None,
         base_prompt: str,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], list[Skill], list[dict[str, Any]], int]:
-        """动态 Top-K 筛选 + Prompt Build，返回建图所需的初始输入。"""
+        memory_recall: Callable[[str, int], list[dict[str, Any]]] | None = None,
+    ) -> tuple[
+        list[dict[str, Any]], list[dict[str, Any]], list[str],
+        list[Skill], list[dict[str, Any]], int,
+    ]:
+        """动态筛选 + Prompt 组装（渐进式披露）。
+
+        - 技能不再按 query 预选并内联正文：全部技能的 name+description 进入
+          System Prompt 目录，由模型通过 ``load_skill`` 按需加载正文；
+        - 长期记忆不再预召回：可通过 ``recall_memory`` 工具按需检索；
+        - 调用方显式传入的 ``memories`` 仍会作为预召回结果注入最新 user 消息；
+        - 工具 schema 统一走 OpenAI ``tools`` 字段（skill 声明的全部工具 + MCP +
+          内部披露工具）。
+        """
         skill_pool = list(skills) if skills is not None else self.skills
-        selected_skills = select_top_k(skill_pool, query, self.cfg.top_k_skills)
 
         declared_tools: list[str] = []
-        for s in selected_skills:
+        for s in skill_pool:
             for t in s.tools:
                 if t in self.registry._tools and t not in declared_tools:
                     declared_tools.append(t)
-        chosen_tools = list(dict.fromkeys(
-            ([t for t in (tool_names or []) if t in self.registry._tools] if tool_names is not None else declared_tools)
-            + declared_tools
-        ))
-        if tool_names is None and not chosen_tools:
-            chosen_tools = list(self.registry._tools)
-        if tool_names is None:
+        if tool_names is not None:
+            chosen_tools = list(dict.fromkeys(
+                [t for t in tool_names if t in self.registry._tools] + declared_tools
+            ))
+        else:
+            chosen_tools = declared_tools
+            if not chosen_tools:
+                chosen_tools = list(self.registry._tools)
             # MCP 工具视为普通 tool 一并传给模型（即使 skill 声明了别的工具也始终附加）
             mcp_tools = self.registry.mcp_tool_names()
             chosen_tools = list(dict.fromkeys(chosen_tools + mcp_tools))
 
-        # 记忆顺序优先保留上游召回的相关性排序（带 relevance/rank_score 时），
-        # 只有未打分的调用方才回退到重要度 + 可提取度排序。
+        # 内部披露工具：技能目录非空即可按需加载；提供记忆回调才暴露 recall_memory
+        harness_names: list[str] = []
+        if skill_pool:
+            harness_names.append(LOAD_SKILL_TOOL)
+        if memory_recall is not None:
+            harness_names.append(RECALL_MEMORY_TOOL)
+        chosen_tools = list(dict.fromkeys(chosen_tools + harness_names))
+
+        # 预召回记忆仅保留调用方显式传入的（渐进式披露下 pipeline 不再传）
         memory_pool = list(memories or [])
         if memory_pool and any("relevance" in m or "rank_score" in m for m in memory_pool):
             memory_pool.sort(
@@ -560,15 +800,20 @@ class AgentRuntime:
         messages = self._build_messages(
             query,
             history=history,
-            skills=selected_skills,
+            skills=skill_pool,
             memories=top_memories,
             tool_names=chosen_tools,
             base_prompt=base_prompt,
+            memory_available=memory_recall is not None,
         )
 
-        schemas = self.registry.list_schemas(chosen_tools)
+        registry_tools = [t for t in chosen_tools if t not in HARNESS_TOOL_NAMES]
+        schemas = self.registry.list_schemas(registry_tools)
+        schemas.extend(harness_tool_schemas(
+            has_skills=bool(skill_pool), memory_available=memory_recall is not None
+        ))
         budget = max_steps or self.cfg.max_steps
-        return messages, schemas, chosen_tools, selected_skills, top_memories, budget
+        return messages, schemas, chosen_tools, skill_pool, top_memories, budget
 
     def _context_update(
         self,
@@ -600,11 +845,16 @@ class AgentRuntime:
         reporter: EventReporter | None = None,
         on_token: Callable[[str], None] | None = None,
         stream_stats: dict[str, Any] | None = None,
+        disclosure: dict[str, Any] | None = None,
     ) -> Any:
         """编译并返回 LangGraph ReAct 状态图（可 invoke / stream / get_state）。"""
         cp = checkpointer if checkpointer is not None else self.checkpointer
         rep = reporter or get_reporter()
-        lc_tools = self._to_langchain_tools(selected_tools)
+        disc = disclosure if disclosure is not None else self._new_disclosure_state()
+        disclosure_stash: list[dict[str, Any]] = []
+        lc_tools = self._to_langchain_tools(
+            selected_tools, disclosure=disc, stash=disclosure_stash
+        )
         bound_llm = self.llm.bind_tools(schemas) if schemas else self.llm
         model_name = self.model_name
         tool_node = (
@@ -799,7 +1049,21 @@ class AgentRuntime:
                 )
             t0 = time.perf_counter()
             out = tool_node.invoke({"messages": state["messages"]})
-            new_msgs: list[ToolMessage] = out.get("messages") or []
+            tool_msgs: list[ToolMessage] = [
+                m for m in (out.get("messages") or []) if isinstance(m, ToolMessage)
+            ]
+            injected = self._drain_disclosure_stash(pending, disclosure_stash)
+            new_msgs: list[BaseMessage] = list(tool_msgs)
+            reminder_text = ""
+            if injected:
+                reminder_text = self._render_disclosure_reminder(injected)
+                if reminder_text:
+                    new_msgs.append(
+                        HumanMessage(
+                            content=reminder_text,
+                            additional_kwargs={"kat_system_reminder": True},
+                        )
+                    )
             latency_ms = round((time.perf_counter() - t0) * 1000, 2)
             results = [
                 {
@@ -808,16 +1072,39 @@ class AgentRuntime:
                     "ok": getattr(m, "status", "success") == "success",
                     "result": str(m.content),
                 }
-                for m in new_msgs
+                for m in tool_msgs
             ]
             io_batch_out = record_io(
                 "tool_batch_after",
                 step=step,
-                count=len(new_msgs),
+                count=len(tool_msgs),
                 latency_ms=latency_ms,
                 results=results,
                 io_seq=io_batch_in["seq"],
             )
+            if reminder_text:
+                injected_items = [
+                    {
+                        "kind": it.get("kind", ""),
+                        "name": it.get("name", ""),
+                        "chars": len(str(it.get("block", ""))),
+                    }
+                    for it in injected
+                ]
+                record_io(
+                    "context_injected",
+                    step=step,
+                    items=injected_items,
+                    content=reminder_text,
+                )
+                if rep:
+                    rep.emit(
+                        "context_injected",
+                        message="按需注入技能/记忆上下文（system-reminder）",
+                        step=step,
+                        items=injected_items,
+                        chars=len(reminder_text),
+                    )
             traces = [dict(t) for t in state["traces"]]
             if traces:
                 traces[-1]["tool_results"] = results
@@ -826,7 +1113,7 @@ class AgentRuntime:
                     "tool_batch_end",
                     message="工具批次完成",
                     step=step,
-                    count=len(new_msgs),
+                    count=len(tool_msgs),
                     latency_ms=latency_ms,
                     results=[{"name": r["name"], "ok": r["ok"], "result": preview(r["result"])}
                              for r in results],
@@ -913,11 +1200,15 @@ class AgentRuntime:
         user_id: str = "",
         callbacks: Any = None,
         on_token: Callable[[str], None] | None = None,
+        memory_recall: Callable[[str, int], list[dict[str, Any]]] | None = None,
     ) -> RunResult:
         """执行一次 LangGraph ReAct 闭环。
 
         ``on_token`` 非空时启用 LLM token 级流式输出：每收到一个文本增量就回调一次
         （支持流式的 ChatModel 走 stream，其他自定义模型自动退回 invoke 不回调）。
+
+        ``memory_recall`` 非空时暴露 ``recall_memory`` 工具，供模型按需检索长期记忆；
+        技能正文通过 ``load_skill`` 工具按需加载。
         """
         t0 = time.perf_counter()
         rep = reporter or (
@@ -951,7 +1242,9 @@ class AgentRuntime:
                 tool_names=tool_names,
                 max_steps=max_steps,
                 base_prompt=base_prompt,
+                memory_recall=memory_recall,
             )
+            disclosure = self._new_disclosure_state(selected_skills, memory_recall)
             cp = checkpointer if checkpointer is not None else self.checkpointer
             # 配有 checkpointer 时必须给 thread_id；未显式指定则生成一次性 id，避免串状态
             if cp and not thread_id:
@@ -988,7 +1281,7 @@ class AgentRuntime:
             stream_stats: dict[str, Any] = {"first_token_ms": None}
             graph = self.build_graph(
                 schemas, chosen_tools, budget, checkpointer=cp, reporter=rep,
-                on_token=on_token, stream_stats=stream_stats,
+                on_token=on_token, stream_stats=stream_stats, disclosure=disclosure,
             )
             config: dict[str, Any] = (
                 {"configurable": {"thread_id": thread_id}} if thread_id else {}
@@ -1027,6 +1320,8 @@ class AgentRuntime:
                 first_token_ms=stream_stats.get("first_token_ms"),
                 steps=final["step"],
                 interrupted=bool(final.get("interrupted")),
+                loaded_skills=list(disclosure.get("loaded_skills") or []),
+                recalled_memory_ids=list(disclosure.get("recalled_memory_ids") or []),
                 context_stats=dict(final.get("context_stats") or {}),
                 io_seq=agent_io_in["seq"],
             )
@@ -1042,13 +1337,19 @@ class AgentRuntime:
                 io_seq=agent_io_out["seq"],
                 io_file=agent_io_out["io_file"],
             )
+            loaded_skills = list(disclosure.get("loaded_skills") or [])
+            used_memories = [str(m.get("memory_id", "")) for m in top_memories]
+            used_memories.extend(
+                mid for mid in (disclosure.get("recalled_memory_ids") or [])
+                if mid not in used_memories
+            )
             return RunResult(
                 answer=answer,
                 messages=final_messages,
                 traces=[StepTrace(**t) for t in final["traces"]],
-                selected_skills=[s.name for s in selected_skills],
+                selected_skills=loaded_skills,
                 selected_tools=chosen_tools,
-                used_memories=[str(m.get("memory_id", "")) for m in top_memories],
+                used_memories=used_memories,
                 latency_ms=latency_ms,
                 interrupted=bool(final.get("interrupted")),
                 context_stats=dict(final.get("context_stats") or {}),

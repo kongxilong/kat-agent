@@ -72,8 +72,11 @@ class PermissionMode:
         }
 
 
-# 只读工具：查询、检索、自反思；写操作：知识入库、创建工单
-_READ_ONLY_TOOLS = ["knowledge_search", "crag_reflect", "query_order"]
+# 只读工具：查询、检索、自反思、按需加载技能/记忆；写操作：知识入库、创建工单
+_READ_ONLY_TOOLS = [
+    "knowledge_search", "crag_reflect", "query_order",
+    "load_skill", "recall_memory",
+]
 _WRITE_TOOLS = ["knowledge_ingest", "create_ticket"]
 
 BUILTIN_MODES: dict[str, PermissionMode] = {
