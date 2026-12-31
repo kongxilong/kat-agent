@@ -92,7 +92,8 @@ resp = pipe.handle("年假怎么申请？", session_id="s1", on_token=lambda del
 |---|---|---|
 | LLM 主备 fallback | `FallbackChatModel` 按 `fallback_retries` 轮循环尝试主模型与 `fallback_model` / `fallbacks`，任意调用失败时指数退避后切换 backup | `LLM.fallback_model`、`LLM.fallbacks`、`LLM.fallback_retries`、`LLM.retry_backoff` |
 | token 窗口检测 | 调用前 `ContextManager.fit()`；每轮 LLM 调用后再检测 `is_over_window()`，超出则 `fit(force_summary=True)` 启用历史摘要 | `token_window`、`model_token_windows`、`context_check_after_llm` |
-| 上下文压缩 | ① 较早轮次 tool 输出仅保留预览（默认 2000 字符）；② 超 `context_recent_turns` 的历史截断；③ 对早期 `context_summary_trigger_turns` 轮摘要，组装为 `system_prompt + skills + tools + 历史摘要 + 最近 N 轮` | `context_tool_preview_chars`、`context_preview_after_turns`、`context_recent_turns`、`context_summary_trigger_turns`、`context_summary_enabled` |
+| 上下文压缩 | ① 较早轮次 tool 输出仅保留预览（默认 2000 字符）；② 超 `context_recent_turns` 的历史截断；③ 对早期 `context_summary_trigger_turns` 轮摘要；System Prompt 仅保留角色约束，动态记忆/技能/工具/query 放在 user 消息的 `<user_memory>` / `<skills>` / `<tools>` 标签块中，且上下文块紧跟 system prompt、位于所有历史消息之前 | `context_tool_preview_chars`、`context_preview_after_turns`、`context_recent_turns`、`context_summary_trigger_turns`、`context_summary_enabled` |
+| 长期记忆精排与引用 | 召回时对候选记忆做语义向量 + 词面覆盖度混合打分，过滤低于 `memory_min_relevance` 的无关记忆；最终进入 Prompt 的记忆 `cited_count + 1` 并刷新 `last_cited_at` | `memory_min_relevance`、`top_k_memories`、`memory_retention_days` |
 | tool 超时与重试 | `ToolRegistry._invoke_with_timeout` 单次调用超时，触发 `call()` 的指数退避重试并写 `tool_audit` | `tool_timeout`、`tool_retry_max`、`tool_retry_backoff` |
 | 多工具并发保序 | `ParallelToolNode` 用线程池并发执行，按 LLM 初始 tool_calls 顺序收集 ToolMessage；`LocalStore`/`HybridStore` 共享 RLock 保证 SQLite 线程安全 | `tool_parallel` |
 | Ctrl+C 终止 | `InterruptController` 捕获 SIGINT 置位，每轮 LLM 调用后检查并优雅收尾（`RunResult.interrupted=True`），结束时恢复原 handler | 构造参数 `interrupt` |

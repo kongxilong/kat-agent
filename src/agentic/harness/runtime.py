@@ -380,6 +380,83 @@ class AgentRuntime:
         """当前生效的备用模型名；未配置时为空字符串。"""
         return str(getattr(self.fallback_model, "model_name", "") or "")
 
+    def build_system_prompt(self, base_prompt: str = "") -> str:
+        """System Prompt 只保留角色设定与通用约束。
+
+        记忆 / 技能 / 工具 / 用户问题全部改为放进 user 消息，避免把动态上下文
+        混入 system prompt 导致模型把背景资料当成长期规则。
+        """
+        return base_prompt or "你是一个可靠、简洁的 AI 助手，基于给定信息与工具回答用户问题。"
+
+    def build_context_blocks(
+        self,
+        skills: list[Skill],
+        memories: list[dict[str, Any]],
+        tool_names: list[str],
+    ) -> list[str]:
+        """把动态上下文组装为带标签的 user 消息片段。"""
+        blocks: list[str] = []
+        if memories:
+            lines = [
+                f"- [{m.get('kind', 'memory')}] {str(m.get('content', '')).strip()}"
+                for m in memories
+                if str(m.get("content", "")).strip()
+            ]
+            if lines:
+                blocks.append("<user_memory>\n" + "\n".join(lines) + "\n</user_memory>")
+        if skills:
+            skill_blocks = [f"### {s.name}\n{s.content}" for s in skills if s.content]
+            if skill_blocks:
+                blocks.append("<skills>\n" + "\n\n".join(skill_blocks) + "\n</skills>")
+        if tool_names:
+            blocks.append(
+                "<tools>\n"
+                + ", ".join(tool_names)
+                + "\n调用工具后依据返回结果作答，不要臆造工具输出。\n</tools>"
+            )
+        return blocks
+
+    def _build_messages(
+        self,
+        query: str,
+        *,
+        history: Iterable[dict[str, Any]] | None,
+        skills: list[Skill],
+        memories: list[dict[str, Any]],
+        tool_names: list[str],
+        base_prompt: str = "",
+    ) -> list[dict[str, Any]]:
+        """组装模型入参：system 只放角色；记忆/技能/工具/最新问题全部放 user 消息。
+
+        消息顺序固定为 ``system -> [上下文 user] -> 历史消息 -> 最新 user``：
+
+        - 仅一条 user 消息（无历史 user 轮次）：把上下文标签与最新 query 合并到同一条
+          user 消息，末尾使用 ``用户最新query: ...``；
+        - 多条 user 消息（已有历史 user 轮次）：带标签的上下文仍紧跟 system prompt、
+          放在所有历史消息之前，随后才是历史消息与用户最新的输入。
+        """
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self.build_system_prompt(base_prompt)}
+        ]
+        hist = [
+            {"role": h.get("role", "user"), "content": h.get("content", "")}
+            for h in list(history or [])[-10:]
+        ]
+        blocks = self.build_context_blocks(skills, memories, tool_names)
+        has_history_user = any(h.get("role") == "user" for h in hist)
+        if blocks and has_history_user:
+            # 上下文紧跟 system、位于所有历史消息之前
+            messages.append({"role": "user", "content": "\n\n".join(blocks)})
+            messages.extend(hist)
+            messages.append({"role": "user", "content": query})
+        elif blocks:
+            content = "\n\n".join(blocks + [f"用户最新query: {query}"])
+            messages.append({"role": "user", "content": content})
+        else:
+            messages.extend(hist)
+            messages.append({"role": "user", "content": query})
+        return messages
+
     def build_prompt(
         self,
         query: str,
@@ -388,19 +465,9 @@ class AgentRuntime:
         tool_names: list[str],
         base_prompt: str = "",
     ) -> str:
-        """Prompt Build：拼装角色设定 + 动态 Top-K 记忆/技能 + 工具使用约定。"""
-        parts = [base_prompt or "你是一个可靠、简洁的 AI 助手，基于给定信息与工具回答用户问题。"]
-        if memories:
-            lines = [f"- [{m.get('kind', 'memory')}] {m['content']}" for m in memories]
-            parts.append("## 相关记忆\n" + "\n".join(lines))
-        if skills:
-            blocks = [f"### {s.name}\n{s.content}" for s in skills if s.content]
-            if blocks:
-                parts.append("## 可用技能指引\n" + "\n\n".join(blocks))
-        if tool_names:
-            parts.append("## 可用工具\n" + ", ".join(tool_names) + "\n调用工具后依据返回结果作答，不要臆造工具输出。")
-        parts.append(f"## 用户问题\n{query}")
-        return "\n\n".join(parts)
+        """兼容旧调用：现在只返回 system prompt，动态上下文见 build_context_blocks。"""
+        _ = (query, skills, memories, tool_names)
+        return self.build_system_prompt(base_prompt)
 
     def _to_langchain_tools(self, names: list[str]) -> list[StructuredTool]:
         """把 ToolRegistry 的 ToolSpec 适配为 LangChain StructuredTool。
@@ -470,19 +537,34 @@ class AgentRuntime:
             mcp_tools = self.registry.mcp_tool_names()
             chosen_tools = list(dict.fromkeys(chosen_tools + mcp_tools))
 
-        top_memories = sorted(
-            list(memories or []),
-            key=lambda m: (float(m.get("importance", 0.5)), float(m.get("retrievability", 1.0))),
-            reverse=True,
-        )[: self.cfg.top_k_memories]
+        # 记忆顺序优先保留上游召回的相关性排序（带 relevance/rank_score 时），
+        # 只有未打分的调用方才回退到重要度 + 可提取度排序。
+        memory_pool = list(memories or [])
+        if memory_pool and any("relevance" in m or "rank_score" in m for m in memory_pool):
+            memory_pool.sort(
+                key=lambda m: (
+                    -float(m.get("rank_score", m.get("relevance", 0.0)) or 0.0),
+                    -float(m.get("relevance", 0.0) or 0.0),
+                )
+            )
+        else:
+            memory_pool.sort(
+                key=lambda m: (
+                    float(m.get("importance", 0.5)),
+                    float(m.get("retrievability", 1.0)),
+                ),
+                reverse=True,
+            )
+        top_memories = memory_pool[: self.cfg.top_k_memories]
 
-        system_prompt = self.build_prompt(
-            query, selected_skills, top_memories, chosen_tools, base_prompt=base_prompt
+        messages = self._build_messages(
+            query,
+            history=history,
+            skills=selected_skills,
+            memories=top_memories,
+            tool_names=chosen_tools,
+            base_prompt=base_prompt,
         )
-        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-        for h in list(history or [])[-10:]:
-            messages.append({"role": h.get("role", "user"), "content": h.get("content", "")})
-        messages.append({"role": "user", "content": query})
 
         schemas = self.registry.list_schemas(chosen_tools)
         budget = max_steps or self.cfg.max_steps

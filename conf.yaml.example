@@ -70,6 +70,9 @@ AGENTIC:
   log_console: false
   log_preview_chars: 500
   spinner: true   # 终端转圈动画（非 TTY 自动静默）
+  # 长期记忆相关性阈值：低于该值的记忆不注入 Prompt（语义相似度 + 词面覆盖度混合分）
+  # memory_min_relevance: 0.5
+  # top_k_memories: 5
   stream: true    # LLM token 级流式输出（--no-stream / KAT_AGENTIC_STREAM=0 关闭）
   # 工具执行前权限校验（对齐 Claude Code 模式 + allow/ask/deny 规则组）
   # 模式: default(只读放行,其余审批) / auto(全部放行) / plan(只读) / ask(全部审批) / deny(全部拒绝)

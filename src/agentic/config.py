@@ -216,6 +216,8 @@ class AgenticConfig:
     handoff_keywords: tuple[str, ...] = ("转人工", "人工客服", "投诉", "找人工")
     chitchat_keywords: tuple[str, ...] = ("你好", "在吗", "谢谢", "再见", "hi", "hello")
     memory_retention_days: int = 90
+    # 记忆召回相关性阈值：低于该值的记忆不进入 Prompt（语义相似度 + 词面覆盖度混合分）
+    memory_min_relevance: float = 0.5
     context_token_budget: int = 6000
 
     # 运行日志与终端 Spinner
@@ -385,6 +387,9 @@ class AgenticConfig:
             ),
             cache_ttl_seconds=_env_int("KAT_AGENTIC_CACHE_TTL", section.get("cache_ttl_seconds", 1800)),
             memory_retention_days=_env_int("KAT_AGENTIC_MEMORY_RETENTION_DAYS", section.get("memory_retention_days", 90)),
+            memory_min_relevance=_env_float(
+                "KAT_AGENTIC_MEMORY_MIN_RELEVANCE", section.get("memory_min_relevance", 0.5)
+            ),
             context_token_budget=_env_int("KAT_AGENTIC_CONTEXT_TOKEN_BUDGET", section.get("context_token_budget", 6000)),
             log_enabled=_env_bool("KAT_AGENTIC_LOG_ENABLED", section.get("log_enabled", True)),
             log_dir=str(g("log_dir", "data/logs")),

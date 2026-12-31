@@ -94,7 +94,7 @@ class AgenticPipeline:
         self.cache = SemanticCache(self.cfg, self.store)
         self.rewriter = QueryRewriter(self.cfg, self.llm)
         self.router = IntentRouter(self.cfg, self.cache, self.rewriter, self.llm)
-        self.memory = MemoryManager(self.cfg, self.store)
+        self.memory = MemoryManager(self.cfg, self.store, embedder=self.retriever.embedder)
 
         self.registry = ToolRegistry(self.cfg, self.store)
         register_knowledge_tools(
@@ -260,12 +260,18 @@ class AgenticPipeline:
                 rep.emit("cache_hit", message="命中语义缓存", level=decision.cache_hit.level,
                          answer=preview(answer))
             else:
-                ctx = self.memory.build_context(conversation_id, user_id=user_id, current_query=query)
+                ctx = self.memory.build_context(
+                    conversation_id,
+                    user_id=user_id,
+                    current_query=decision.rewritten_query or query,
+                )
                 rep.emit(
                     "memory_context",
                     message="加载分层记忆与上下文",
                     history_turns=len(ctx["history"]),
                     memories=len(ctx["memories"]),
+                    memory_ids=[str(m.get("memory_id", "")) for m in ctx["memories"]],
+                    memory_scores=[m.get("relevance") for m in ctx["memories"]],
                     summary=preview(ctx["summary"]),
                 )
                 run = self.runtime.run(

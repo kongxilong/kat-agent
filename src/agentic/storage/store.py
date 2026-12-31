@@ -67,6 +67,10 @@ class LocalStore(LockedMethodsMixin):
                 "conversation_id": "TEXT NOT NULL DEFAULT ''",
                 "request_id": "TEXT NOT NULL DEFAULT ''",
             },
+            "memories": {
+                "cited_count": "INTEGER NOT NULL DEFAULT 0",
+                "last_cited_at": "TEXT NOT NULL DEFAULT ''",
+            },
         }
         for table, cols in additions.items():
             existing = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
@@ -495,8 +499,9 @@ class LocalStore(LockedMethodsMixin):
         self.conn.execute(
             """INSERT INTO memories (memory_id, user_id, conversation_id, content, kind,
                importance, stability, difficulty, elapsed_days, last_review_at,
-               next_review_at, repetition, retrievability, source, meta_json, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               next_review_at, repetition, retrievability, source, cited_count,
+               last_cited_at, meta_json, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(memory_id) DO UPDATE SET
                  content=excluded.content, importance=excluded.importance,
                  stability=excluded.stability, difficulty=excluded.difficulty,
@@ -511,11 +516,29 @@ class LocalStore(LockedMethodsMixin):
                 mem.get("elapsed_days", 0.0), mem.get("last_review_at", now_iso()),
                 mem.get("next_review_at", now_iso()), mem.get("repetition", 0),
                 mem.get("retrievability", 1.0), mem.get("source", ""),
+                int(mem.get("cited_count", 0) or 0), str(mem.get("last_cited_at", "") or ""),
                 json.dumps(mem.get("meta") or {}, ensure_ascii=False),
                 mem.get("created_at", now_iso()),
             ),
         )
         self.conn.commit()
+
+    def mark_memories_cited(
+        self, memory_ids: Iterable[str], *, cited_at: str = ""
+    ) -> int:
+        """记录记忆被引用：cited_count + 1，并更新最近被引用时间。"""
+        ids = list(dict.fromkeys(str(mid) for mid in memory_ids if mid))
+        if not ids:
+            return 0
+        ts = cited_at or now_iso()
+        with self.conn:
+            self.conn.executemany(
+                """UPDATE memories
+                   SET cited_count = cited_count + 1, last_cited_at = ?
+                   WHERE memory_id = ?""",
+                [(ts, mid) for mid in ids],
+            )
+        return len(ids)
 
     def list_memories(
         self, user_id: str = "default", min_retrievability: float = 0.0,

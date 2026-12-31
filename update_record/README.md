@@ -16,3 +16,5 @@
 | [0.1.0.10](0.1.0.10/UPDATE.md) | 2026-12-31 | 新增 SQLite 显式初始化：`scripts/init_db.py`、`init-db` 子命令与 `/init-db`（主库 + 追踪库，幂等、`--reset` 重建） |
 | [0.1.0.11](0.1.0.11/UPDATE.md) | 2026-12-31 | 新增 LLM token 级流式输出（`stream` 配置、`--no-stream`、首 token 停止 Spinner 并逐段打印、TTFT 与 `first_token_ms` 记录、流式工具调用与 fallback），并归档与 Yunjue-Agent async/stream 方案对比结论 |
 | [0.1.0.12](0.1.0.12/UPDATE.md) | 2026-12-31 | 修正短期记忆写入：`add_exchange` 单事务按 `user -> assistant` 写完整轮次、覆盖 QA/缓存/闲聊/转人工；中断标记 `interrupted`；转人工工单独立落 `handoff_tickets` 表 |
+| [0.1.0.13](0.1.0.13/UPDATE.md) | 2026-12-31 | 长期记忆增加相关性精排与阈值过滤、引用次数/最近引用时间统计；Prompt 改为 System 纯角色，记忆/技能/工具以 `<user_memory>/<skills>/<tools>` 标签放入 user 消息 |
+| [0.1.0.14](0.1.0.14/UPDATE.md) | 2026-12-31 | Prompt 动态上下文位置修正：`<user_memory>/<skills>/<tools>` 紧跟 system prompt、位于所有历史用户消息之前 |

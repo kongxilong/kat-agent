@@ -74,7 +74,7 @@ TABLE_DOCS: dict[str, dict[str, str]] = {
     },
     "memories": {
         "role": "MySQL mock · 长期记忆与艾宾浩斯保鲜",
-        "columns": "memory_id(PK), user_id, conversation_id, content, kind, importance, stability, difficulty, elapsed_days, last_review_at, next_review_at, repetition, retrievability, source, meta_json, created_at",
+        "columns": "memory_id(PK), user_id, conversation_id, content, kind, importance, stability, difficulty, elapsed_days, last_review_at, next_review_at, repetition, retrievability, source, cited_count, last_cited_at, meta_json, created_at",
         "usage": "艾宾浩斯模型：retrain/repetition/stability/difficulty 决定记忆可提取度与下次复习时间。",
     },
     "maintenance_log": {
@@ -181,6 +181,8 @@ def ddl(dim: int = 512) -> str:
         repetition INTEGER NOT NULL DEFAULT 0,
         retrievability REAL NOT NULL DEFAULT 1.0,
         source TEXT NOT NULL DEFAULT '',
+        cited_count INTEGER NOT NULL DEFAULT 0,
+        last_cited_at TEXT NOT NULL DEFAULT '',
         meta_json TEXT NOT NULL DEFAULT '{{}}',
         created_at TEXT NOT NULL
     );
