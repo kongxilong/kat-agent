@@ -66,6 +66,26 @@ print(sorted(graph.get_graph().nodes.keys()))   # ['__end__', '__start__', 'call
 
 `run()` 仍兼容原有全部参数（`history` / `memories` / `skills` / `tool_names` / `max_steps` / `base_prompt`），并新增 `checkpointer` 与 `thread_id` 两个可选参数；不传时行为与改造前完全一致。
 
+## 流式输出（token 级）与同步/异步取舍
+
+CLI 交互终端与 `chat` 子命令默认开启 **token 级流式输出**：`OpenAIChatModel.stream()` 消费 `ChatOpenAI.stream()` 的 `AIMessageChunk`，逐段回调文本增量并自动聚合流式 `tool_call_chunks`、完整文本与 usage；`AgentRuntime.run(..., on_token=cb)` 在 `call_model` / `wrap_up` 节点把增量传给回调，首 token 到达时发出 `llm_first_token` 事件并记录 `first_token_ms`（`RunResult.first_token_ms`、`StepTrace.first_token_ms`、`agent_output` 日志）。CLI 收到首个增量即停止 Spinner 并逐段 `flush` 到终端，结束后再输出 `[intent | route | cache | request]` 元信息；可用 `--no-stream`、`AGENTIC.stream: false`（或 `KAT_AGENTIC_STREAM=0`）关闭。
+
+```python
+from src.agentic import AgenticConfig, AgenticPipeline
+
+cfg = AgenticConfig.load()
+pipe = AgenticPipeline(cfg)
+resp = pipe.handle("年假怎么申请？", session_id="s1", on_token=lambda delta: print(delta, end="", flush=True))
+```
+
+**为什么保留同步主链路而不整体改 async**：当前 CLI 是单用户顺序请求，瓶颈在 LLM 网络 I/O 的首字延迟，而非 CPU 或并发；SQLite、fastembed、检索与工具注册均为同步接口，整体改成 `async def` 需要重写运行时、存储与管线且风险高。流式输出用同步迭代器即可把首字延迟从「整段生成完成」降到「首个 token」，配合已有的 `ParallelToolNode` 多工具并发，已覆盖主要体验瓶颈。参考的 Yunjue-Agent 之所以使用 async，是因为其 manager / tool_developer / executor 节点需要 `asyncio.gather` 并发执行多个独立 LLM 判定与子进程工具生成，并通过 LangGraph `astream` 推送节点级状态事件，而非为了单请求的 token 流式。若未来提供多请求并发 HTTP 服务或异步工具，再引入异步图与 `ainvoke` 更合适。
+
+流式与容错约定：
+- `FallbackChatModel.stream()` 仅在尚未输出任何 token 时按原策略退避切换 backup；已输出部分正文后失败直接抛错，避免重复/错乱内容；
+- 不支持 `stream` 的自定义 `ChatModel` 自动退回同步 `invoke`（不触发 token 回调，功能不受影响）；
+- 流式调用的日志与用量口径不变：仍只记一次 `llm_input` / `llm_output` / `llm_usage`，不会按 token 写日志；
+- 流式过程中检测到 Ctrl+C / `InterruptController` 会关闭底层流并保留已生成文本，`RunResult.interrupted=True`。
+
 ## 稳定性增强：Fallback / Token 窗口 / 并发 / 中断
 
 | 能力 | 实现 | 关键配置 |

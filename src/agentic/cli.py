@@ -71,6 +71,14 @@ def _color(text: str, code: str) -> str:
     return f"{code}{text}{_Ansi.RESET}"
 
 
+def _write_stream(delta: str) -> None:
+    """把流式 token 增量立即写到标准输出（不换行，逐段 flush）。"""
+    if not delta:
+        return
+    sys.stdout.write(delta)
+    sys.stdout.flush()
+
+
 def _add_db_arg(parser: argparse.ArgumentParser) -> None:
     """子命令也接受全局开关（置于子命令前后均可），且不覆盖已解析的全局值。"""
     parser.add_argument("--db", default=argparse.SUPPRESS, help="SQLite 数据库路径（覆盖配置）")
@@ -86,7 +94,7 @@ def _add_db_arg(parser: argparse.ArgumentParser) -> None:
                         default=argparse.SUPPRESS,
                         help="本地 LangSmith 追踪模式（local/self_hosted/off）")
     for flag in ("--log-json", "--log-console", "--no-log", "--no-spinner",
-                 "--no-log-per-session"):
+                 "--no-stream", "--no-log-per-session"):
         parser.add_argument(flag, action="store_true", default=argparse.SUPPRESS)
 
 
@@ -112,6 +120,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-log-per-session", action="store_true",
                    help="关闭按 session 分文件夹存储日志（默认每个 session 一个目录）")
     p.add_argument("--no-spinner", action="store_true", help="关闭终端转圈动画")
+    p.add_argument("--no-stream", action="store_true",
+                   help="关闭 LLM token 级流式输出（等待完整响应后一次性打印）")
     p.add_argument("--permission-mode", default=None,
                    help="工具权限模式（default/auto/plan/ask/deny，可在终端用 /permissions 切换）")
     p.add_argument("--langsmith-mode", choices=["local", "self_hosted", "off"], default=None,
@@ -284,6 +294,8 @@ def _cfg(args: argparse.Namespace) -> AgenticConfig:
         cfg.log_per_session = False
     if getattr(args, "no_spinner", False):
         cfg.spinner = False
+    if getattr(args, "no_stream", False):
+        cfg.stream = False
     if getattr(args, "permission_mode", None):
         try:
             cfg.permissions.set_mode(args.permission_mode)
@@ -334,15 +346,31 @@ def cmd_chat(args: argparse.Namespace) -> None:
     try:
         set_session_logger(sid, cfg=cfg)
         set_session_context(sid)
+        streamed = {"started": False}
         with _spinner(cfg, "正在理解问题…") as sp:
-            resp = pipe.handle(
-                args.query, conversation_id=conv, session_id=sid, request_id=rid,
+            def on_token(delta: str) -> None:
+                if not delta:
+                    return
+                if not streamed["started"]:
+                    streamed["started"] = True
+                if sp.is_running():
+                    sp.stop()
+                _write_stream(delta)
+
+            kwargs: dict[str, Any] = dict(
+                conversation_id=conv, session_id=sid, request_id=rid,
                 user_id=args.user_id, dept=args.dept,
                 use_cache=not args.no_cache, progress=sp.on_event,
             )
+            if cfg.stream:
+                kwargs["on_token"] = on_token
+            resp = pipe.handle(args.query, **kwargs)
+        if streamed["started"]:
+            _write_stream("\n")
         print(f"[{resp.intent} | {resp.route_reason} | cache={resp.cache_hit or '-'} | "
               f"session={sid} | request={rid} | {resp.latency_ms:.0f}ms]")
-        print(resp.answer)
+        if not streamed["started"]:
+            print(resp.answer)
         if resp.rewritten_query != resp.query:
             print(f"(rewritten: {resp.rewritten_query})")
     finally:
@@ -1142,21 +1170,42 @@ def _handle_query(
     user_id: str,
     say: Callable[[Any], None] = print,
     spinner_box: dict[str, Any] | None = None,
+    stream_out: Callable[[str], None] | None = None,
 ) -> None:
     rid = new_request_id()
+    write = stream_out or _write_stream
+    streamed = {"started": False}
     with _spinner(cfg, "正在理解问题…") as sp:
         if spinner_box is not None:
             spinner_box["current"] = sp
+
+        def on_token(delta: str) -> None:
+            if not delta:
+                return
+            if not streamed["started"]:
+                streamed["started"] = True
+            if sp.is_running():
+                sp.stop()
+            write(delta)
+
         try:
-            resp = pipe.handle(
-                query, conversation_id=conversation_id, session_id=session_id,
+            kwargs: dict[str, Any] = dict(
+                conversation_id=conversation_id, session_id=session_id,
                 request_id=rid, user_id=user_id, progress=sp.on_event,
             )
+            if cfg.stream:
+                kwargs["on_token"] = on_token
+            resp = pipe.handle(query, **kwargs)
         finally:
             if spinner_box is not None:
                 spinner_box["current"] = None
-    say(f"[{resp.intent} | {resp.route_reason} | cache={resp.cache_hit or '-'} | "
-        f"request={rid}] {resp.answer}")
+    if streamed["started"]:
+        write("\n")
+        say(f"[{resp.intent} | {resp.route_reason} | cache={resp.cache_hit or '-'} | "
+            f"request={rid}]")
+    else:
+        say(f"[{resp.intent} | {resp.route_reason} | cache={resp.cache_hit or '-'} | "
+            f"request={rid}] {resp.answer}")
 
 
 def _activate_session(cfg: AgenticConfig, session_id: str) -> None:
@@ -1437,6 +1486,7 @@ def _interactive_loop(
                 "session_id": sid, "conversation_id": conv, "user_id": uid,
                 "db_path": cfg.db_path, "skills_dir": cfg.skills_dir,
                 "embed_model": cfg.embed_model, "spinner": cfg.spinner,
+                "stream": cfg.stream,
                 "model": active_model_name(cfg),
                 "fallback_model": cfg.llm.fallback_model_name,
                 "fallback_retries": cfg.llm.fallback_retries,

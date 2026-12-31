@@ -172,6 +172,7 @@ class AgenticPipeline:
         reporter: EventReporter | None = None,
         progress: Any = None,
         run_id: str = "",
+        on_token: Any = None,
     ) -> PipelineResponse:
         """处理一次用户请求。
 
@@ -254,6 +255,7 @@ class AgenticPipeline:
                     history=ctx["history"],
                     memories=ctx["memories"],
                     reporter=rep,
+                    on_token=on_token,
                     base_prompt=(
                         "你是企业内部知识答疑与智能客服助手。优先依据知识库与已注册工具作答，"
                         "回答简洁、有依据；无法确认时说明并可建议转人工。"

@@ -41,6 +41,8 @@ cp conf.yaml.example conf.yaml             # 可选，按需填 LLM 与权限配
 >>> exit                       # 输入 exit 或 quit 均可退出
 ```
 
+回答默认按 **LLM token 级流式输出**：首 token 到达即停止 Spinner 并逐段打印正文，全部结束后再输出一行 `[intent | route | cache | request]` 元信息；可用 `--no-stream`、`KAT_AGENTIC_STREAM=0` 或 `AGENTIC.stream: false` 关闭。流式调用在尚未输出任何 token 时失败仍会自动切换备用模型，已输出部分正文后失败则直接报错避免内容重复。
+
 常用 `/cmd`：
 
 | 分类 | 命令 | 说明 |

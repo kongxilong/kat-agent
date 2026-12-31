@@ -6,10 +6,10 @@ A local-first Agentic RAG platform for internal knowledge Q&A and general-purpos
 
 ## Key Capabilities
 
-- **Interactive REPL**: starts directly in a multi-turn chat terminal (natural language = conversation; everything else is `/cmd`). On startup, choose to resume an existing `session_id` or start a new one.
+- **Interactive REPL**: starts directly in a multi-turn chat terminal (natural language = conversation; everything else is `/cmd`), with token-level streaming output (`--no-stream` / `KAT_AGENTIC_STREAM=0` to disable). On startup, choose to resume an existing `session_id` or start a new one.
 - **Full RAG pipeline**: intent routing (rules / cache / small model), exact + vector semantic cache, coreference rewrite, BM25 + vector hybrid recall with RRF and model reranking, Small-to-Big expansion, and CRAG self-reflection.
 - **LangGraph ReAct harness**: dynamic Top-K Skills / Tools / Memory, unified local & MCP tool contract, parallel ordered tool execution, timeouts, and exponential-backoff retries.
-- **Primary/backup model failover**: configure `fallback_model` / `fallbacks`; automatic failover on rate limits or errors. `/model` switches models per session, `/stat` tracks per-call token usage in a local ledger (`usage.jsonl`).
+- **Primary/backup model failover**: configure `fallback_model` / `fallbacks`; automatic failover on rate limits or errors (streaming switches models only before the first token is emitted). `/model` switches models per session, `/stat` tracks per-call token usage in a local ledger (`usage.jsonl`).
 - **Pre-execution permissions**: Claude Code-style `default / auto / plan / ask / deny` modes plus `allow / ask / deny` rule groups; approval resumes the same LangGraph run without restarting.
 - **Sessions & local observability**: session catalog merged from current session + SQLite memory + log folders; per-session log directories with `session_id` on every record; `agent_io.jsonl` captures full LLM messages/responses and tool before/after payloads; local LangSmith-compatible Run tree and Web UI (bound to `127.0.0.1`, no cloud upload).
 

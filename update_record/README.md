@@ -14,3 +14,4 @@
 | [0.1.0.8](0.1.0.8/UPDATE.md) | 2026-12-31 | 新增 MCP 支持：内置 MCP Server/Client、`AGENTIC.mcp` 配置、Runtime 自动注册 `mcp_<tool>` 工具并在调用前剥离 `mcp_` 前缀 |
 | [0.1.0.9](0.1.0.9/UPDATE.md) | 2026-12-31 | 修复交互终端 Tab 后无法删除字符：兼容 macOS libedit，改用 `bind ^I rl_complete` 并修正 `/` 分词导致的 `/cmd` 补全失效 |
 | [0.1.0.10](0.1.0.10/UPDATE.md) | 2026-12-31 | 新增 SQLite 显式初始化：`scripts/init_db.py`、`init-db` 子命令与 `/init-db`（主库 + 追踪库，幂等、`--reset` 重建） |
+| [0.1.0.11](0.1.0.11/UPDATE.md) | 2026-12-31 | 新增 LLM token 级流式输出（`stream` 配置、`--no-stream`、首 token 停止 Spinner 并逐段打印、TTFT 与 `first_token_ms` 记录、流式工具调用与 fallback），并归档与 Yunjue-Agent async/stream 方案对比结论 |

@@ -70,6 +70,7 @@ AGENTIC:
   log_console: false
   log_preview_chars: 500
   spinner: true   # 终端转圈动画（非 TTY 自动静默）
+  stream: true    # LLM token 级流式输出（--no-stream / KAT_AGENTIC_STREAM=0 关闭）
   # 工具执行前权限校验（对齐 Claude Code 模式 + allow/ask/deny 规则组）
   # 模式: default(只读放行,其余审批) / auto(全部放行) / plan(只读) / ask(全部审批) / deny(全部拒绝)
   # 规则支持工具名与 * 通配符（如 create_*）；具体度优先，同级 deny > ask > allow

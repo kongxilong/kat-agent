@@ -16,7 +16,7 @@ import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
-from typing import Any, Iterable, Protocol
+from typing import Any, Iterable, Iterator, Protocol
 
 from .config import LLMConfig
 from .io_log import current_llm_phase, current_step, record_io
@@ -43,6 +43,38 @@ class LLMResponse:
     @property
     def has_tool_calls(self) -> bool:
         return bool(self.tool_calls)
+
+
+@dataclass
+class LLMStreamChunk:
+    """流式 LLM 输出片段。
+
+    - 中间片段：``text`` 为本次新增的文本增量；
+    - 最后一片：``response`` 携带完整 ``LLMResponse``（含完整文本、tool_calls 与 usage），
+      方便调用方在流式展示后直接复用原有非流式逻辑。
+    """
+
+    text: str = ""
+    response: LLMResponse | None = None
+
+
+def _chunk_text(content: Any) -> str:
+    """从 LangChain chunk.content 中提取可展示文本（兼容 str 与内容块列表）。"""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    return str(content)
 
 
 def _usage_kwargs(usage: dict[str, Any]) -> dict[str, Any]:
@@ -292,6 +324,159 @@ class OpenAIChatModel:
         )
         return resp
 
+    def stream(self, messages: list[dict[str, Any]]) -> Iterator[LLMStreamChunk]:
+        """流式调用 ChatOpenAI，逐段产出文本增量，最后产出完整 LLMResponse。
+
+        日志/用量口径与 ``invoke`` 完全一致：仍只记录一次 llm_input / llm_output /
+        llm_usage，避免按 token 落盘导致日志爆炸。
+        """
+        t0 = time.perf_counter()
+        step, phase = current_step(), current_llm_phase()
+        io_in = record_io(
+            "llm_input",
+            model=self.model_name,
+            step=step,
+            phase=phase,
+            messages=messages,
+            tool_schemas=self.tools,
+            config={
+                "base_url": self.cfg.base_url,
+                "model": self.cfg.model,
+                "temperature": self.cfg.temperature,
+                "max_tokens": self.cfg.max_tokens,
+                "timeout": self.cfg.timeout,
+                "stream": True,
+            },
+        )
+        emit(
+            "llm_input",
+            message="LLM 入参已记录（完整 messages 见 agent_io.jsonl）",
+            step=step,
+            model=self.model_name,
+            phase=phase,
+            messages=len(messages),
+            tools=[s.get("name") for s in self.tools],
+            stream=True,
+            io_seq=io_in["seq"],
+            io_file=io_in["io_file"],
+        )
+        content_parts: list[str] = []
+        tool_calls_acc: dict[int, dict[str, Any]] = {}
+        merged: Any = None
+        first_token_ms: float | None = None
+        try:
+            llm = self._base.bind_tools(self.tools) if self.tools else self._base
+            chunks = llm.stream(_to_langchain_messages(messages))
+            try:
+                for chunk in chunks:
+                    if merged is None:
+                        merged = chunk
+                    else:
+                        try:
+                            merged = merged + chunk
+                        except Exception:  # noqa: BLE001 - 合并不支持时保留旧值，仅影响 usage 聚合
+                            pass
+                    text = _chunk_text(getattr(chunk, "content", ""))
+                    if text:
+                        if first_token_ms is None:
+                            first_token_ms = round((time.perf_counter() - t0) * 1000, 2)
+                        content_parts.append(text)
+                        yield LLMStreamChunk(text=text)
+                    for tc in (getattr(chunk, "tool_call_chunks", None) or []):
+                        if not isinstance(tc, dict):
+                            continue
+                        raw_index = tc.get("index")
+                        index = int(raw_index) if isinstance(raw_index, int) else len(tool_calls_acc)
+                        slot = tool_calls_acc.setdefault(
+                            index, {"id": "", "name": "", "args": []}
+                        )
+                        if tc.get("id") and not slot["id"]:
+                            slot["id"] = str(tc["id"])
+                        if tc.get("name") and not slot["name"]:
+                            slot["name"] = str(tc["name"])
+                        piece = tc.get("args")
+                        if isinstance(piece, str) and piece:
+                            slot["args"].append(piece)
+                        elif isinstance(piece, dict):
+                            slot["args"].append(json.dumps(piece, ensure_ascii=False))
+            finally:
+                close = getattr(chunks, "close", None)
+                if callable(close):
+                    close()
+        except Exception as exc:  # noqa: BLE001 - 记录失败现场后向上抛出
+            record_io(
+                "llm_error",
+                model=self.model_name,
+                step=step,
+                phase=phase,
+                error=str(exc),
+                error_type=type(exc).__name__,
+                latency_ms=round((time.perf_counter() - t0) * 1000, 2),
+                messages=messages,
+                io_seq=io_in["seq"],
+            )
+            raise
+        calls: list[ToolCall] = []
+        for index in sorted(tool_calls_acc):
+            slot = tool_calls_acc[index]
+            name = str(slot["name"] or "")
+            if not name:
+                continue
+            raw_args = "".join(slot["args"]).strip()
+            try:
+                parsed_args = json.loads(raw_args) if raw_args else {}
+            except json.JSONDecodeError:
+                parsed_args = {"_raw": raw_args}
+            if not isinstance(parsed_args, dict):
+                parsed_args = {"value": parsed_args}
+            calls.append(
+                ToolCall(
+                    id=str(slot["id"] or uuid.uuid4().hex[:8]),
+                    name=name,
+                    arguments=parsed_args,
+                )
+            )
+        resp = LLMResponse(content="".join(content_parts), tool_calls=calls)
+        resp.usage = _extract_usage(merged, messages, resp) if merged is not None else _estimated_usage(messages, resp)
+        latency_ms = (time.perf_counter() - t0) * 1000
+        io_out = record_io(
+            "llm_output",
+            model=self.model_name,
+            step=step,
+            phase=phase,
+            response={
+                "content": resp.content,
+                "tool_calls": [asdict(c) for c in resp.tool_calls],
+                "usage": resp.usage,
+            },
+            latency_ms=round(latency_ms, 2),
+            first_token_ms=first_token_ms,
+            stream=True,
+            io_seq=io_in["seq"],
+        )
+        emit(
+            "llm_output",
+            message="LLM 响应已记录（完整 response 见 agent_io.jsonl）",
+            step=step,
+            model=self.model_name,
+            phase=phase,
+            content=resp.content,
+            tool_calls=[c.name for c in resp.tool_calls],
+            usage=resp.usage,
+            latency_ms=round(latency_ms, 2),
+            first_token_ms=first_token_ms,
+            stream=True,
+            io_seq=io_out["seq"],
+            io_file=io_out["io_file"],
+        )
+        record_llm_usage(
+            model=self.model_name,
+            latency_ms=latency_ms,
+            phase="main",
+            **_usage_kwargs(resp.usage),
+        )
+        yield LLMStreamChunk(response=resp)
+
 
 class MockChatModel:
     """离线确定性模型：用于无密钥验证 ReAct 闭环与工具调用。
@@ -371,6 +556,13 @@ class MockChatModel:
             **_usage_kwargs(resp.usage),
         )
         return resp
+
+    def stream(self, messages: list[dict[str, Any]]) -> Iterator[LLMStreamChunk]:
+        """离线模型流式适配：复用 invoke 的确定性结果与日志口径。"""
+        resp = self.invoke(messages)
+        if resp.content:
+            yield LLMStreamChunk(text=resp.content)
+        yield LLMStreamChunk(response=resp)
 
     def _invoke(self, messages: list[dict[str, Any]]) -> LLMResponse:
         observations = [m for m in messages if m.get("role") == "tool"]
@@ -565,6 +757,92 @@ class FallbackChatModel:
                     retryable=retryable,
                     error=str(exc),
                 )
+                if attempt < total and retryable:
+                    time.sleep(self.backoff * (2 ** min(attempt - 1, 4)))
+                if not retryable:
+                    break
+        raise RuntimeError(
+            f"All LLM candidates failed after {total} attempts: {self.last_errors[-1]}"
+        ) from last_exc
+
+    def stream(self, messages: list[dict[str, Any]]) -> Iterator[LLMStreamChunk]:
+        """流式主备切换。
+
+        - 首选候选模型尚未输出任何 token 即失败时，按与 ``invoke`` 相同的策略退避并切换 backup；
+        - 一旦已经向调用方输出过文本片段，就无法回滚/重放，此时直接抛出异常避免正文重复错乱。
+        - 候选模型未实现 ``stream``（如测试桩）时自动退回一次 ``invoke``。
+        """
+        total = self.max_retries * len(self.candidates)
+        self.last_errors = []
+        last_exc: Exception | None = None
+        for attempt in range(1, total + 1):
+            idx = (attempt - 1) % len(self.candidates)
+            model = self.candidates[idx]
+            name = str(getattr(model, "model_name", type(model).__name__))
+            emitted = False
+            final: LLMResponse | None = None
+            try:
+                stream_method = getattr(model, "stream", None)
+                if callable(stream_method):
+                    stream_iter = stream_method(messages)
+                    try:
+                        for chunk in stream_iter:
+                            if chunk.text:
+                                emitted = True
+                                yield LLMStreamChunk(text=chunk.text)
+                            if chunk.response is not None:
+                                final = chunk.response
+                    finally:
+                        close = getattr(stream_iter, "close", None)
+                        if callable(close):
+                            close()
+                    if final is None:
+                        raise RuntimeError("LLM stream ended without final response")
+                    if attempt > 1:
+                        logger.info("LLM streaming fallback succeeded on attempt %d with %s", attempt, name)
+                        emit(
+                            "llm_fallback",
+                            message=f"备用模型 {name} 调用成功",
+                            model=name,
+                            attempt=attempt,
+                            ok=True,
+                        )
+                    yield LLMStreamChunk(response=final)
+                    return
+                resp = model.invoke(messages)
+                if resp.content:
+                    emitted = True
+                    yield LLMStreamChunk(text=resp.content)
+                yield LLMStreamChunk(response=resp)
+                return
+            except Exception as exc:  # noqa: BLE001 - 统一切换 backup 模型
+                last_exc = exc
+                kind = classify_llm_error(exc)
+                retryable = is_retryable_error(exc)
+                msg = f"attempt={attempt} model={name} kind={kind} retryable={retryable} error={exc}"
+                self.last_errors.append(msg)
+                logger.warning(
+                    "LLM stream failed (%s); %s", msg,
+                    "already emitted partial output, aborting" if emitted else (
+                        "will try next backup" if retryable else "non-retryable client error, aborting"
+                    ),
+                )
+                emit(
+                    "llm_fallback" if (retryable and not emitted) else "llm_error",
+                    message=(
+                        f"模型 {name} 流式输出中断，停止重试" if emitted
+                        else (f"模型 {name} 失败，切换备用模型…" if retryable
+                              else f"模型 {name} 请求非法，停止重试")
+                    ),
+                    model=name,
+                    attempt=attempt,
+                    ok=False,
+                    kind=kind,
+                    retryable=retryable and not emitted,
+                    error=str(exc),
+                )
+                if emitted:
+                    raise
                 if attempt < total and retryable:
                     time.sleep(self.backoff * (2 ** min(attempt - 1, 4)))
                 if not retryable:

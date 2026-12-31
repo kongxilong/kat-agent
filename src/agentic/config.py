@@ -17,7 +17,7 @@ LLM 容错与上下文窗口：
   AGENTIC.tool_parallel / tool_timeout 控制并发工具调用与超时；
   AGENTIC.log_* 控制运行日志（文本 + JSONL 事件流，log_per_session 分会话文件夹），
   AGENTIC.db_query_log_* 控制 SQLite 查询日志（agent_db.jsonl，查询前参数 + 查询后结果），
-  spinner 控制终端动画；
+  spinner 控制终端动画；stream 控制 LLM token 级流式输出（KAT_AGENTIC_STREAM / --no-stream）；
   AGENTIC.permissions 控制工具执行前权限模式与 allow/ask/deny 规则组
   （KAT_AGENTIC_PERMISSION_MODE 等环境变量可覆盖）；
   AGENTIC.langsmith 控制本地优先的 LangSmith 兼容 Run 追踪与查看
@@ -231,6 +231,8 @@ class AgenticConfig:
     db_query_log_max_chars: int = 2000
     db_query_log_include_ddl: bool = False
     spinner: bool = True
+    # LLM token 级流式输出（CLI 逐字打印；关闭后仍等待完整响应）
+    stream: bool = True
 
     # 备用模型顶层别名（与 AGENTIC.LLM.fallback_model 同步）
     fallback_model: str | dict[str, Any] = ""
@@ -406,6 +408,7 @@ class AgenticConfig:
                 "KAT_AGENTIC_DB_QUERY_LOG_INCLUDE_DDL", section.get("db_query_log_include_ddl", False)
             ),
             spinner=_env_bool("KAT_AGENTIC_SPINNER", section.get("spinner", True)),
+            stream=_env_bool("KAT_AGENTIC_STREAM", section.get("stream", True)),
             fallback_model=fallback_model,
             llm=llm,
             permissions=PermissionConfig.from_dict(section.get("permissions") or {}),

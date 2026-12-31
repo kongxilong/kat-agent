@@ -28,7 +28,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Iterable, Literal, TypedDict
+from typing import Annotated, Any, Callable, Iterable, Literal, TypedDict
 
 from langchain_core.messages import (
     AIMessage,
@@ -93,6 +93,7 @@ class StepTrace:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     tool_results: list[dict[str, Any]] = field(default_factory=list)
     latency_ms: float = 0.0
+    first_token_ms: float | None = None
 
 
 @dataclass
@@ -108,6 +109,7 @@ class RunResult:
     interrupted: bool = False
     context_stats: dict[str, Any] = field(default_factory=dict)
     run_id: str = ""
+    first_token_ms: float = 0.0
 
 
 class ParallelToolNode(ToolNode):
@@ -215,6 +217,50 @@ def _from_chat_dicts(messages: list[dict[str, Any]]) -> list[BaseMessage]:
         else:
             out.append(HumanMessage(content=content))
     return out
+
+
+def _invoke_llm_with_stream(
+    model: Any,
+    messages: list[dict[str, Any]],
+    on_token: Callable[[str], None] | None,
+    interrupt: InterruptController,
+) -> tuple[LLMResponse, bool]:
+    """优先流式调用模型；不支持 stream 的自定义模型退回同步 invoke。
+
+    返回 ``(response, interrupted)``：流式过程中检测到中断时立即关闭底层流，
+    以已生成的文本构造部分响应并标记 interrupted=True。
+    """
+    if on_token is None or not hasattr(model, "stream"):
+        return model.invoke(messages), interrupt.is_set()
+    stream_iter = model.stream(messages)
+    parts: list[str] = []
+    final: LLMResponse | None = None
+    interrupted = False
+    try:
+        for chunk in stream_iter:
+            text = str(getattr(chunk, "text", "") or "")
+            if text:
+                if interrupt.is_set():
+                    interrupted = True
+                    break
+                parts.append(text)
+                try:
+                    on_token(text)
+                except Exception:  # noqa: BLE001 - UI 回调失败不能中断推理
+                    logger.debug("on_token callback failed", exc_info=True)
+            resp = getattr(chunk, "response", None)
+            if resp is not None:
+                final = resp
+            if interrupt.is_set():
+                interrupted = True
+                break
+    finally:
+        close = getattr(stream_iter, "close", None)
+        if callable(close):
+            close()
+    if final is not None:
+        return final, interrupted or interrupt.is_set()
+    return LLMResponse(content="".join(parts)), True
 
 
 class AgentRuntime:
@@ -470,6 +516,8 @@ class AgentRuntime:
         *,
         checkpointer: Any = None,
         reporter: EventReporter | None = None,
+        on_token: Callable[[str], None] | None = None,
+        stream_stats: dict[str, Any] | None = None,
     ) -> Any:
         """编译并返回 LangGraph ReAct 状态图（可 invoke / stream / get_state）。"""
         cp = checkpointer if checkpointer is not None else self.checkpointer
@@ -526,10 +574,30 @@ class AgentRuntime:
                           messages=llm_dicts, tool_schemas=schemas)
                 if custom_llm_io else None
             )
+            stream_ctx = {"first_token_ms": None}
+
+            def _on_token(delta: str) -> None:
+                if stream_ctx["first_token_ms"] is None:
+                    stream_ctx["first_token_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+                    if stream_stats is not None and not stream_stats.get("first_token_ms"):
+                        stream_stats["first_token_ms"] = stream_ctx["first_token_ms"]
+                    if rep:
+                        rep.emit(
+                            "llm_first_token",
+                            message="LLM 首个 token 已返回",
+                            step=step,
+                            model=model_name,
+                            phase="main",
+                            first_token_ms=stream_ctx["first_token_ms"],
+                        )
+                if on_token is not None:
+                    on_token(delta)
+
             with trace_ctx as span:
                 try:
-                    response: LLMResponse = bound_llm.invoke(llm_dicts)
-                    interrupted = self.interrupt.is_set()
+                    response, interrupted = _invoke_llm_with_stream(
+                        bound_llm, llm_dicts, _on_token if on_token is not None else None, self.interrupt
+                    )
                 except InterruptedError:
                     interrupted = True
                     response = LLMResponse(content="")
@@ -575,6 +643,7 @@ class AgentRuntime:
                 "tool_calls": [{"name": c.name, "arguments": c.arguments} for c in response.tool_calls],
                 "tool_results": [],
                 "latency_ms": (time.perf_counter() - t0) * 1000,
+                "first_token_ms": stream_ctx["first_token_ms"],
             }
             if rep:
                 rep.emit(
@@ -695,8 +764,24 @@ class AgentRuntime:
                 msg_updates: list[Any] = (
                     [RemoveMessage(id=REMOVE_ALL_MESSAGES)] + list(pre.messages) if pre.changed else []
                 )
-                response = self.llm.invoke(_to_chat_dicts(pre.messages))
-                interrupted = self.interrupt.is_set()
+                t_wrap = time.perf_counter()
+                wrap_first = {"done": False}
+
+                def _wrap_on_token(delta: str) -> None:
+                    if not wrap_first["done"] and stream_stats is not None:
+                        wrap_first["done"] = True
+                        stream_stats["first_token_ms"] = round(
+                            (time.perf_counter() - t_wrap) * 1000, 2
+                        )
+                    if on_token is not None:
+                        on_token(delta)
+
+                response, interrupted = _invoke_llm_with_stream(
+                    self.llm,
+                    _to_chat_dicts(pre.messages),
+                    _wrap_on_token if on_token is not None else None,
+                    self.interrupt,
+                )
                 msg_updates.append(AIMessage(content=response.content))
                 return {
                     "messages": msg_updates,
@@ -745,8 +830,13 @@ class AgentRuntime:
         request_id: str = "",
         user_id: str = "",
         callbacks: Any = None,
+        on_token: Callable[[str], None] | None = None,
     ) -> RunResult:
-        """执行一次 LangGraph ReAct 闭环。"""
+        """执行一次 LangGraph ReAct 闭环。
+
+        ``on_token`` 非空时启用 LLM token 级流式输出：每收到一个文本增量就回调一次
+        （支持流式的 ChatModel 走 stream，其他自定义模型自动退回 invoke 不回调）。
+        """
         t0 = time.perf_counter()
         rep = reporter or (
             get_reporter()
@@ -813,8 +903,10 @@ class AgentRuntime:
                 permission_mode=self.permissions.mode,
                 io_seq=agent_io_in["seq"],
             )
+            stream_stats: dict[str, Any] = {"first_token_ms": None}
             graph = self.build_graph(
-                schemas, chosen_tools, budget, checkpointer=cp, reporter=rep
+                schemas, chosen_tools, budget, checkpointer=cp, reporter=rep,
+                on_token=on_token, stream_stats=stream_stats,
             )
             config: dict[str, Any] = (
                 {"configurable": {"thread_id": thread_id}} if thread_id else {}
@@ -850,6 +942,7 @@ class AgentRuntime:
                 answer=answer,
                 messages=final_messages,
                 latency_ms=round(latency_ms, 2),
+                first_token_ms=stream_stats.get("first_token_ms"),
                 steps=final["step"],
                 interrupted=bool(final.get("interrupted")),
                 context_stats=dict(final.get("context_stats") or {}),
@@ -860,6 +953,7 @@ class AgentRuntime:
                 message="Agent 闭环结束",
                 answer=preview(answer),
                 latency_ms=round(latency_ms, 2),
+                first_token_ms=stream_stats.get("first_token_ms"),
                 steps=final["step"],
                 interrupted=bool(final.get("interrupted")),
                 context_stats=dict(final.get("context_stats") or {}),
@@ -877,6 +971,7 @@ class AgentRuntime:
                 interrupted=bool(final.get("interrupted")),
                 context_stats=dict(final.get("context_stats") or {}),
                 run_id=rep.run_id,
+                first_token_ms=float(stream_stats.get("first_token_ms") or 0.0),
             )
         finally:
             if self._owns_interrupt and interrupt is None:

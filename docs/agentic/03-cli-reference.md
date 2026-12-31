@@ -80,6 +80,7 @@
 .venv/bin/python -m src.agentic.cli repl --session-id sess_customer_01
 .venv/bin/python -m src.agentic.cli chat "年假怎么申请？" --session-id sess_customer_01
 
-# 全局运行控制：关闭 spinner / 调整日志级别与目录
-.venv/bin/python -m src.agentic.cli --no-spinner --log-level DEBUG --log-dir data/logs chat "年假怎么申请？"
+# 全局运行控制：关闭 spinner / 关闭流式输出 / 调整日志级别与目录
+.venv/bin/python -m src.agentic.cli --no-spinner --no-stream --log-level DEBUG --log-dir data/logs chat "年假怎么申请？"
+# 流式输出默认开启（token 到达即打印）；也可用 AGENTIC.stream=false 或 KAT_AGENTIC_STREAM=0 关闭
 ```
