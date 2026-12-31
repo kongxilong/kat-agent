@@ -15,7 +15,7 @@
 
 核心类 `HybridStore` 提供 `add_document` / `add_documents` / `search` / `search_candidates` / `delete_document` / `clear` / `stats`。精排服务通过 `create_reranker()` 获取，在 `HybridRetriever` 中接入，可用 `KAT_AGENTIC_RERANK_ENABLED` 开关、`KAT_AGENTIC_RERANK_MODEL` 切换模型（中文更强可选 `BAAI/bge-reranker-v2-m3-int8`）。
 
-> **与 Agentic RAG 的关系**：本模块已完全内聚到 `src/agentic/retrieval/`，是 Agentic RAG 的唯一检索引擎（原独立 `src/retrieval/` 已移除）。`ddl(dim)` 定义了 `documents / chunks / chunks_fts / chunks_vec` 四张检索表的唯一结构，`HybridStore` 支持注入外部 `sqlite3.Connection` 与分层切片（`level` / `parent_chunk_id`）。`src/agentic/knowledge.HybridRetriever` 直接复用本模块的召回与 RRF 粗排，再叠加权限过滤、模型精排（`reranker.py`）与 Small-to-Big，详见 `docs/agentic_rag.md`。
+> **与 Agentic RAG 的关系**：本模块已完全内聚到 `src/agentic/retrieval/`，是 Agentic RAG 的唯一检索引擎（原独立 `src/retrieval/` 已移除）。`ddl(dim)` 定义了 `documents / chunks / chunks_fts / chunks_vec` 四张检索表的唯一结构，`HybridStore` 支持注入外部 `sqlite3.Connection` 与分层切片（`level` / `parent_chunk_id`）。`src/agentic/knowledge.HybridRetriever` 直接复用本模块的召回与 RRF 粗排，再叠加权限过滤、模型精排（`reranker.py`）与 Small-to-Big，详见 `docs/agentic.md`。
 
 ## 2. 环境准备
 
