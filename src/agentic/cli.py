@@ -1002,8 +1002,43 @@ def _handle_permission_command(
     say(_color("[permissions] 参数有误，输入 /permissions 查看用法", _Ansi.YELLOW))
 
 
+def _is_libedit(readline_module: Any) -> bool:
+    """macOS 系统 Python 的 ``readline`` 实际是 libedit，补全与绑定语法都与 GNU readline 不同。"""
+    doc = (getattr(readline_module, "__doc__", None) or "").lower()
+    return "libedit" in doc or "editline" in doc
+
+
+def _build_completer(names: list[str], readline_module: Any) -> Callable[[str, int], str | None]:
+    """构造 ``/cmd`` 补全器，同时兼容 GNU readline 与 libedit 的 ``text`` / 光标下标差异。"""
+
+    def complete(text: str, state: int) -> str | None:
+        # libedit 把 "/" 当作分词符，补全词只会是 "he" 而不是 "/he"，
+        # 因此统一从行缓冲区还原“已输入行 + 当前补全词”的完整前缀。
+        try:
+            buf = readline_module.get_line_buffer()
+            beg = readline_module.get_begidx()
+            end = readline_module.get_endidx()
+        except Exception:  # noqa: BLE001 - 兼容不支持 begidx/endidx 的实现
+            buf, beg, end = text, 0, len(text)
+        if beg < 0 or end < 0 or end > len(buf) or end < beg:
+            buf, beg, end = text, 0, len(text)
+        head = buf[:beg]
+        word = buf[beg:end] or text
+        prefix = head + word
+        # 只补全行首命令本身；命令参数（已出现空格）不做补全，避免误触发
+        if not prefix.startswith("/") or " " in prefix:
+            return None
+        matches = [n for n in names if n.startswith(prefix)]
+        if state >= len(matches):
+            return None
+        # readline 只用返回值替换 [beg, end)，需去掉 beg 之前已经输入过的部分
+        return matches[state][len(head):] + " "
+
+    return complete
+
+
 def _init_input_support() -> None:
-    """TTY 下启用历史记录与 /cmd 的 Tab 补全（对齐 cli/cli.py 的输入体验）。"""
+    """TTY 下启用历史记录与 /cmd 的 Tab 补全（兼容 GNU readline 与 macOS libedit）。"""
     if not sys.stdin.isatty():
         return
     try:
@@ -1019,14 +1054,14 @@ def _init_input_support() -> None:
             "/config", "/permissions", "/model", "/stat", "/traces", "/chat", "/repl",
         })
 
-        def complete(text: str, state: int) -> str | None:
-            if not text.startswith("/"):
-                return None
-            matches = [n for n in names if n.startswith(text)]
-            return matches[state] + " " if state < len(matches) else None
-
-        readline.set_completer(complete)
-        readline.parse_and_bind("tab: complete")
+        readline.set_completer(_build_completer(names, readline))
+        if _is_libedit(readline):
+            # libedit 不认 GNU readline 的 "tab: complete"：解析失败后 Tab 未被绑定，
+            # 按键会作为字面字符 \t 插入行内，退格时先删掉这个看不见的 Tab，
+            # 表现出来就是“输入的字符删不掉”。
+            readline.parse_and_bind("bind ^I rl_complete")
+        else:
+            readline.parse_and_bind("tab: complete")
         readline.set_history_length(1000)
     except Exception:  # noqa: BLE001 - 输入增强不可用时静默降级
         pass
