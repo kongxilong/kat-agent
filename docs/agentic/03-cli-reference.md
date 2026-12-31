@@ -63,6 +63,13 @@
 .venv/bin/python -m src.agentic.cli traces
 .venv/bin/python -m src.agentic.cli traces --serve
 
+# MCP（Model Context Protocol）Server 配置与连接（详见 09-mcp.md）
+.venv/bin/python -m src.agentic.cli mcp                 # 当前配置摘要（不连接）
+.venv/bin/python -m src.agentic.cli mcp --connect       # 实际握手并列出 mcp_<tool> 工具
+.venv/bin/python -m src.agentic.cli mcp --json
+.venv/bin/python -m src.agentic.mcp.demo_server        # 启动内置演示 MCP Server（stdio）
+.venv/bin/python -m src.agentic.mcp.demo_server --transport http --port 8899
+
 # 显式指定会话 ID；repl 每轮输入自动生成独立 request_id
 .venv/bin/python -m src.agentic.cli repl --session-id sess_customer_01
 .venv/bin/python -m src.agentic.cli chat "年假怎么申请？" --session-id sess_customer_01

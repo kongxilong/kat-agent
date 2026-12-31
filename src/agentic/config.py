@@ -21,7 +21,10 @@ LLM 容错与上下文窗口：
   AGENTIC.permissions 控制工具执行前权限模式与 allow/ask/deny 规则组
   （KAT_AGENTIC_PERMISSION_MODE 等环境变量可覆盖）；
   AGENTIC.langsmith 控制本地优先的 LangSmith 兼容 Run 追踪与查看
-  （KAT_AGENTIC_LANGSMITH_* 环境变量可覆盖，默认不上传云端）。
+  （KAT_AGENTIC_LANGSMITH_* 环境变量可覆盖，默认不上传云端）；
+  AGENTIC.mcp 配置 MCP（Model Context Protocol）Server（stdio/http），
+  启动时连接并拉取工具，以 ``mcp_<tool_name>`` 前缀注册进 ToolRegistry 供模型调用
+  （KAT_AGENTIC_MCP_ENABLED / KAT_AGENTIC_MCP_SERVERS 环境变量可覆盖）。
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from typing import Any
 
 import yaml
 
+from .mcp.config import MCPConfig
 from .permissions import PermissionConfig
 from .tracing import LangSmithConfig
 
@@ -234,6 +238,7 @@ class AgenticConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     permissions: PermissionConfig = field(default_factory=PermissionConfig)
     langsmith: LangSmithConfig = field(default_factory=LangSmithConfig)
+    mcp: MCPConfig = field(default_factory=MCPConfig)
     raw: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -323,6 +328,17 @@ class AgenticConfig:
         if not isinstance(model_windows, dict):
             model_windows = {}
 
+        mcp_raw = section.get("mcp") or {}
+        mcp_raw = dict(mcp_raw) if isinstance(mcp_raw, dict) else {}
+        env_servers = _env_json("KAT_AGENTIC_MCP_SERVERS", None)
+        if env_servers is not None:
+            mcp_raw["servers"] = env_servers
+        mcp_raw["enabled"] = _env_bool("KAT_AGENTIC_MCP_ENABLED", mcp_raw.get("enabled", True))
+        mcp_prefix = os.environ.get("KAT_AGENTIC_MCP_TOOL_PREFIX")
+        if mcp_prefix:
+            mcp_raw["tool_prefix"] = mcp_prefix
+        mcp_cfg = MCPConfig.from_dict(mcp_raw)
+
         return cls(
             db_path=str(g("db_path", "data/agentic.sqlite")),
             skills_dir=str(g("skills_dir", "example/agentic/skills")),
@@ -394,5 +410,6 @@ class AgenticConfig:
             llm=llm,
             permissions=PermissionConfig.from_dict(section.get("permissions") or {}),
             langsmith=LangSmithConfig.from_dict(section.get("langsmith") or {}),
+            mcp=mcp_cfg,
             raw=section,
         )

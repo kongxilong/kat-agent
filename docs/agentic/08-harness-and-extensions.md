@@ -37,7 +37,7 @@ with LocalStore(cfg.db_path) as store:
     print(rt.run("北京今天多少度？").answer)
 ```
 
-`@registry.tool` 自动从类型注解推断 JSON Schema 并做参数校验；调用失败时指数退避重试（默认 3 次，退避基数 0.5s），每次写 `tool_audit` 表。也可用 `registry.register(...)` 显式传 `parameters`，或用 `registry.register_mcp(...)` 预留 MCP 工具位（在 `mcp_adapter()` 接入真实 MCP 客户端）。
+`@registry.tool` 自动从类型注解推断 JSON Schema 并做参数校验；调用失败时指数退避重试（默认 3 次，退避基数 0.5s），每次写 `tool_audit` 表。也可用 `registry.register(...)` 显式传 `parameters`；远端 MCP 工具由 `AGENTIC.mcp` 配置自动接入（以 `mcp_<tool_name>` 注册、调用前剥离前缀），详见 [09 · MCP Server、配置与 Runtime 接入](09-mcp.md)。
 
 ## 通用用途（非客服）
 

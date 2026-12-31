@@ -111,6 +111,23 @@ class AgenticPipeline:
         """供 CLI/服务注入交互式审批回调，与 runtime 共享同一个权限闸门。"""
         self.permissions.set_approval_handler(handler)
 
+    @property
+    def mcp(self) -> Any:
+        """Runtime 持有的 MCPManager（未配置 MCP 时为 None）。"""
+        return getattr(self.runtime, "mcp", None)
+
+    def close(self) -> None:
+        """释放 Pipeline 持有的外部资源（MCP 子进程/连接等）。"""
+        close = getattr(self.runtime, "close", None)
+        if callable(close):
+            close()
+
+    def __enter__(self) -> "AgenticPipeline":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
     def _register_default_tools(self) -> None:
         """演示用业务工具：订单查询与转工单，展示「注册 tools 即扩展能力」。"""
         orders = {

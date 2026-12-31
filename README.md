@@ -8,7 +8,7 @@
 
 - **多轮交互终端**：启动直接进入终端，自然语言即多轮会话；启动时可选择续接历史 session 或新建，其他能力统一 `/cmd`（`/skills`、`/sessions`、`/model`、`/stat`、`/traces` 等）。
 - **完整 RAG 链路**：意图路由（规则/缓存/小模型）、精准与向量语义缓存、多轮指代消解、BM25 + 向量混合召回 + RRF + 模型精排、Small-to-Big、CRAG 自反思。
-- **LangGraph ReAct Harness**：Top-K 动态加载 Skills/Tools/Memory，本地 Tool 与 MCP Tool 统一契约，工具并发保序执行、超时与指数退避重试。
+- **LangGraph ReAct Harness**：Top-K 动态加载 Skills/Tools/Memory；内置遵循 MCP 协议的 Server/Client，`AGENTIC.mcp` 配置 stdio / HTTP MCP Server，远端工具以 `mcp_<tool_name>` 注册为普通 Tool 传给模型，执行前自动剥离 `mcp_` 前缀再调用；工具并发保序执行、超时与指数退避重试。
 - **主备模型容错**：`fallback_model` / `fallbacks` 配置备用模型，主模型限流或失败自动切换；`/model` 会话内切换模型，`/stat` 按次记录并合计 token 消耗（`usage.jsonl`）。
 - **执行前权限审批**：对齐 Claude Code 的 `default / auto / plan / ask / deny` 模式与 `allow / ask / deny` 规则组，审批后在原执行闭环内继续，不重跑。
 - **会话与可观测**：会话目录综合当前会话 + SQLite 记忆 + 日志；按 session 分目录日志且每条带 `session_id`；`agent_io.jsonl` 完整记录每次 LLM 召回的 messages/响应与工具执行前后入参；本地 LangSmith 兼容 Run 树与 Web UI（默认 `127.0.0.1`，不上传云端）。
@@ -102,7 +102,7 @@ with LocalStore(cfg.db_path, dim=cfg.embed_dim) as store:
 ## 文档
 
 - [使用文档（主文档）](docs/agentic.md) — 安装、交互终端、命令、配置与示例
-- [系列文档：架构 / 表结构 / CLI / 会话与日志 / 模型与 fallback / 权限 / 本地追踪 / 扩展](docs/agentic/01-architecture.md)
+- [系列文档：架构 / 表结构 / CLI / 会话与日志 / 模型与 fallback / 权限 / 本地追踪 / 扩展 / MCP](docs/agentic/01-architecture.md)
 - [检索引擎](docs/retrieval.md) · [RAG 评测](docs/evaluation.md) · [配置参考](docs/configuration_reference.md)
 - [版本更新记录](update_record/README.md)
 

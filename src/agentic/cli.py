@@ -22,8 +22,9 @@ from typing import Any, Callable
 warnings.filterwarnings("ignore", message=r"invalid escape sequence", category=SyntaxWarning)
 
 from .config import AgenticConfig
-from .harness import Spinner, load_skills
+from .harness import Spinner, ToolRegistry, load_skills
 from .knowledge import KnowledgeIngestor
+from .mcp.manager import MCPManager
 from .memory import MemoryManager
 from .db_log import configure_db_query_log
 from .io_log import DB_FILE_NAME, IO_FILE_NAME, load_io_records
@@ -230,6 +231,12 @@ def _build_parser() -> argparse.ArgumentParser:
     s.add_argument("--prune-days", type=int, default=None, help="清理 N 天前的本地 Run")
     s.add_argument("--json", action="store_true")
 
+    s = sub.add_parser("mcp", help="查看/连接 MCP Server 配置与工具（--connect 实际握手并列出工具）")
+    _add_db_arg(s)
+    s.add_argument("--conf", default=None, help="指定 conf.yaml 路径")
+    s.add_argument("--connect", action="store_true", help="实际连接各 MCP Server 并列出注册后的 mcp_<tool> 工具")
+    s.add_argument("--json", action="store_true")
+
     return p
 
 
@@ -244,7 +251,8 @@ def _cfg(args: argparse.Namespace) -> AgenticConfig:
             include_ddl=bound.db_query_log_include_ddl,
         )
         return copy.copy(bound)
-    cfg = AgenticConfig.load()
+    conf_path = getattr(args, "conf", None)
+    cfg = AgenticConfig.load(conf_path) if conf_path else AgenticConfig.load()
     if getattr(args, "db", None):
         cfg.db_path = args.db
     if getattr(args, "log_level", None):
@@ -308,19 +316,22 @@ def cmd_chat(args: argparse.Namespace) -> None:
     sid = args.session_id or new_session_id()
     rid = args.request_id or new_request_id()
     conv = args.conversation_id or sid
-    set_session_logger(sid, cfg=cfg)
-    set_session_context(sid)
-    with _spinner(cfg, "正在理解问题…") as sp:
-        resp = pipe.handle(
-            args.query, conversation_id=conv, session_id=sid, request_id=rid,
-            user_id=args.user_id, dept=args.dept,
-            use_cache=not args.no_cache, progress=sp.on_event,
-        )
-    print(f"[{resp.intent} | {resp.route_reason} | cache={resp.cache_hit or '-'} | "
-          f"session={sid} | request={rid} | {resp.latency_ms:.0f}ms]")
-    print(resp.answer)
-    if resp.rewritten_query != resp.query:
-        print(f"(rewritten: {resp.rewritten_query})")
+    try:
+        set_session_logger(sid, cfg=cfg)
+        set_session_context(sid)
+        with _spinner(cfg, "正在理解问题…") as sp:
+            resp = pipe.handle(
+                args.query, conversation_id=conv, session_id=sid, request_id=rid,
+                user_id=args.user_id, dept=args.dept,
+                use_cache=not args.no_cache, progress=sp.on_event,
+            )
+        print(f"[{resp.intent} | {resp.route_reason} | cache={resp.cache_hit or '-'} | "
+              f"session={sid} | request={rid} | {resp.latency_ms:.0f}ms]")
+        print(resp.answer)
+        if resp.rewritten_query != resp.query:
+            print(f"(rewritten: {resp.rewritten_query})")
+    finally:
+        pipe.close()
 
 
 def cmd_repl(args: argparse.Namespace) -> None:
@@ -352,6 +363,78 @@ def cmd_stats(args: argparse.Namespace) -> None:
     cfg = _cfg(args)
     with LocalStore(cfg.db_path, dim=cfg.embed_dim) as store:
         print(json.dumps(store.stats(), ensure_ascii=False, indent=2))
+
+
+def _mcp_config_summary(cfg: AgenticConfig) -> dict[str, Any]:
+    """未实际连接时的 MCP 配置摘要（用于 /mcp 与 mcp 子命令展示）。"""
+    return {
+        "enabled": cfg.mcp.enabled,
+        "tool_prefix": cfg.mcp.tool_prefix,
+        "fail_fast": cfg.mcp.fail_fast,
+        "servers": [
+            {
+                "name": s.name,
+                "enabled": s.enabled,
+                "status": "configured" if s.enabled else "disabled",
+                "transport": s.transport,
+                "endpoint": s.endpoint,
+                "prefix": s.effective_prefix(cfg.mcp.tool_prefix),
+                "timeout": s.timeout,
+                "tool_allowlist": s.tool_allowlist,
+                "tool_denylist": s.tool_denylist,
+                "tools": [],
+                "error": "",
+            }
+            for s in cfg.mcp.servers
+        ],
+        "tools": [],
+    }
+
+
+def _print_mcp_summary(cfg: AgenticConfig, summary: dict[str, Any],
+                       say: Callable[[Any], None] = print) -> None:
+    servers = summary.get("servers") or []
+    say(f"[mcp] enabled={summary.get('enabled', cfg.mcp.enabled)} | "
+        f"tool_prefix={summary.get('tool_prefix', cfg.mcp.tool_prefix)} | "
+        f"servers={len(servers)} | tools={len(summary.get('tools') or [])}")
+    if not servers:
+        say("  未配置 MCP Server：在 conf.yaml 的 AGENTIC.mcp.servers 中添加，"
+            "或设置环境变量 KAT_AGENTIC_MCP_SERVERS")
+        return
+    for s in servers:
+        status = s.get("status") or ("enabled" if s.get("enabled", True) else "disabled")
+        detail = f"  - {s.get('name')} [{status}] {s.get('transport')} {s.get('endpoint') or ''}".rstrip()
+        tools = s.get("tools") or []
+        if tools:
+            detail += f" | tools={', '.join(tools)}"
+        policy = []
+        if s.get("tool_allowlist"):
+            policy.append(f"allow={s['tool_allowlist']}")
+        if s.get("tool_denylist"):
+            policy.append(f"deny={s['tool_denylist']}")
+        if policy:
+            detail += f" | {', '.join(policy)}"
+        say(detail)
+        if s.get("error"):
+            say(f"      error: {s['error']}")
+
+
+def cmd_mcp(args: argparse.Namespace) -> None:
+    cfg = _cfg(args)
+    if getattr(args, "connect", False) and cfg.mcp.servers:
+        registry = ToolRegistry(cfg)
+        manager = MCPManager(cfg.mcp, registry)
+        try:
+            manager.connect_all()
+            summary = manager.summary()
+        finally:
+            manager.close()
+    else:
+        summary = _mcp_config_summary(cfg)
+    if getattr(args, "json", False):
+        print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
+        return
+    _print_mcp_summary(cfg, summary)
 
 
 def cmd_demo(args: argparse.Namespace) -> None:
@@ -772,6 +855,7 @@ COMMANDS: dict[str, Callable[[argparse.Namespace], None]] = {
     "benchmark": cmd_benchmark, "evaluate": cmd_evaluate,
     "model": cmd_model, "stat": cmd_stat,
     "sessions": cmd_sessions, "logs": cmd_logs, "traces": cmd_traces,
+    "mcp": cmd_mcp,
 }
 
 _INTERACTIVE_HELP = """\
@@ -794,6 +878,7 @@ _INTERACTIVE_HELP = """\
   运维   /skills            列出可用 skills
          /tables            列出所有数据表
          /stats             查看库统计
+         /mcp [--connect]   查看 MCP Server 配置 / 实际连接并列出 mcp_<tool> 工具
          /ingest <路径>     知识入库 [--mode --dept --hyde]
          /maintain          记忆整理 [--min-retrievability]
          /demo              运行端到端演示
@@ -1289,7 +1374,24 @@ def _interactive_loop(
                     "deny": cfg.permissions.deny,
                 },
                 "langsmith": cfg.langsmith.as_dict(),
+                "mcp": {
+                    "enabled": cfg.mcp.enabled,
+                    "tool_prefix": cfg.mcp.tool_prefix,
+                    "servers": [s.name for s in cfg.mcp.servers],
+                    "tools": pipe.mcp.summary()["tools"] if pipe is not None and getattr(pipe, "mcp", None) else [],
+                },
             }, ensure_ascii=False, indent=2))
+            continue
+        if cmd == "mcp":
+            live = getattr(pipe, "mcp", None) if pipe is not None else None
+            if live is not None:
+                summary = live.summary()
+                if "--json" in tokens[1:]:
+                    say(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
+                else:
+                    _print_mcp_summary(cfg, summary, say)
+                continue
+            _run_slash_command(cfg, tokens, say)
             continue
         if cmd == "permissions":
             _handle_permission_command(cfg, tokens, pipe, say)
@@ -1310,7 +1412,15 @@ def _interactive_loop(
                 except ValueError as exc:
                     say(_color(f"[model] {exc}", _Ansi.RED))
                     continue
+                old_pipe = pipe
                 pipe = None  # 下次提问用新模型重建 pipeline
+                if old_pipe is not None:
+                    close_pipe = getattr(old_pipe, "close", None)
+                    if callable(close_pipe):
+                        try:
+                            close_pipe()
+                        except Exception:  # noqa: BLE001 - 清理失败不影响切换
+                            pass
                 say(_color(f"[model] 已切换当前会话模型: {active_model_name(cfg)}", _Ansi.GREEN))
             _show_models(cfg, say)
             continue

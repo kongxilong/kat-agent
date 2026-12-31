@@ -15,7 +15,7 @@ from .runtime import (
 )
 from .skills import Skill, load_skills, select_top_k
 from .spinner import DEFAULT_EVENT_MESSAGES, Spinner
-from .tools import ToolRegistry, ToolSpec, make_tool_result
+from .tools import MCP_TOOL_PREFIX, ToolRegistry, ToolSpec, make_tool_result, strip_mcp_prefix
 
 __all__ = [
     "AgentRuntime", "RunResult", "StepTrace", "render_transcript",
@@ -24,6 +24,6 @@ __all__ = [
     "InterruptController", "ApprovalResult", "PermissionConfig",
     "PermissionManager", "PermissionMode",
     "Skill", "load_skills", "select_top_k",
-    "ToolRegistry", "ToolSpec", "make_tool_result",
+    "ToolRegistry", "ToolSpec", "make_tool_result", "MCP_TOOL_PREFIX", "strip_mcp_prefix",
     "Spinner", "DEFAULT_EVENT_MESSAGES",
 ]

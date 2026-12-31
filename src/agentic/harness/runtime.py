@@ -231,6 +231,7 @@ class AgentRuntime:
         context_manager: ContextManager | None = None,
         interrupt: InterruptController | None = None,
         permissions: PermissionManager | PermissionConfig | None = None,
+        mcp_manager: Any = None,
     ):
         self.cfg = cfg or AgenticConfig.load()
         if self.cfg.log_enabled:
@@ -280,6 +281,45 @@ class AgentRuntime:
             if self.cfg.langsmith.enabled and self.cfg.langsmith.mode != "off"
             else None
         )
+        # MCP 接入：配置启用且存在 servers 时自动连接并把远端工具注册为 mcp_<tool_name>
+        self._owns_mcp = False
+        self.mcp: Any = mcp_manager
+        if self.mcp is not None:
+            if getattr(self.mcp, "registry", None) is None:
+                self.mcp.bind_registry(self.registry)
+            self.mcp.connect_all()
+        else:
+            mcp_cfg = getattr(self.cfg, "mcp", None)
+            if (
+                mcp_cfg is not None
+                and getattr(mcp_cfg, "enabled", False)
+                and getattr(mcp_cfg, "servers", None)
+            ):
+                from ..mcp.manager import MCPManager
+
+                manager = MCPManager(mcp_cfg, self.registry)
+                try:
+                    manager.connect_all()
+                except Exception:
+                    manager.close()
+                    raise
+                self.mcp = manager
+                self._owns_mcp = True
+
+    def close(self) -> None:
+        """释放 Runtime 自建的 MCP 连接/子进程（幂等）。"""
+        if self.mcp is not None and self._owns_mcp:
+            try:
+                self.mcp.close()
+            finally:
+                self.mcp = None
+                self._owns_mcp = False
+
+    def __enter__(self) -> "AgentRuntime":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
 
     def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
         """注入交互式审批回调；审批阻塞期间 ReAct 图保持挂起，结果返回后继续执行。"""
@@ -379,6 +419,10 @@ class AgentRuntime:
         ))
         if tool_names is None and not chosen_tools:
             chosen_tools = list(self.registry._tools)
+        if tool_names is None:
+            # MCP 工具视为普通 tool 一并传给模型（即使 skill 声明了别的工具也始终附加）
+            mcp_tools = self.registry.mcp_tool_names()
+            chosen_tools = list(dict.fromkeys(chosen_tools + mcp_tools))
 
         top_memories = sorted(
             list(memories or []),
@@ -852,6 +896,11 @@ class AgentRuntime:
             "tool_parallel": self.cfg.tool_parallel,
             "permission_mode": self.permissions.mode,
             "langsmith": self.cfg.langsmith.as_dict(),
+            "mcp": self.mcp.summary() if self.mcp is not None else {
+                "enabled": bool(getattr(getattr(self.cfg, "mcp", None), "enabled", False)),
+                "servers": [],
+                "tools": [],
+            },
         }
 
 

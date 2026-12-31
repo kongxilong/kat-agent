@@ -9,6 +9,11 @@ from .knowledge import (
     CRAGReflector, HybridRetriever, KnowledgeIngestor, register_knowledge_tools,
 )
 from .memory import MemoryManager
+from .mcp import (
+    BaseMCPClient, HttpMCPClient, InMemoryMCPClient, MCPClientError, MCPConfig,
+    MCPManager, MCPServer, MCPServerConfig, MCPToolError, StdioMCPClient,
+    build_demo_server,
+)
 from .models import ModelOption, active_model_name, load_model_options
 from .observability import AgentEvent, EventLogger, EventReporter, configure_logging
 from .permissions import (
@@ -42,4 +47,7 @@ __all__ = [
     "IO_FILE_NAME", "load_io_records", "record_io",
     "BUILTIN_MODES", "ApprovalResult", "PermissionConfig", "PermissionManager", "PermissionMode",
     "LangSmithConfig", "LangSmithTraceCallback", "LocalTraceStore", "build_callbacks",
+    "MCPConfig", "MCPServerConfig", "MCPServer", "MCPManager",
+    "BaseMCPClient", "StdioMCPClient", "HttpMCPClient", "InMemoryMCPClient",
+    "MCPClientError", "MCPToolError", "build_demo_server",
 ]
