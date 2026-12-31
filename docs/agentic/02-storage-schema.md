@@ -17,7 +17,8 @@
 | 表名 | 字段 | 用途 |
 |---|---|---|
 | `conversations` | `id(PK), user_id, title, status, created_at, updated_at` | 会话主表，一次多轮对话的唯一标识 |
-| `turns` | `id(PK), conversation_id, session_id, request_id, role, content, intent, rewritten_query, cache_hit, latency_ms, meta_json, created_at` | 每轮输入/回答、所属会话/请求 ID、意图分类、改写结果、缓存命中与耗时 |
+| `turns` | `id(PK), conversation_id, session_id, request_id, role, content, intent, rewritten_query, cache_hit, latency_ms, meta_json, created_at` | 短期对话记忆。仅在一轮问题得到最终答案后，由 `store.add_exchange()` 在同一事务内按 `user -> assistant` 顺序写入完整轮次；改写、摘要、工具循环等中间步骤不写此表 |
+| `handoff_tickets` | `id(PK), ticket_id(UNIQUE), session_id, conversation_id, request_id, user_id, question, reason, status, meta_json, created_at` | 独立记录转人工工单与触发场景（`intent_handoff` / `tool_call`），不写入 `turns` 短期记忆 |
 | `documents` | `doc_id(PK), title, source, owner_dept, acl_json, lang, content_hash, status, version, created_at, updated_at` | 知识文档台账与权限；`content_hash` 用于分钟级增量判重 |
 | `chunks` | `chunk_id(PK), doc_id, seq, text, level, parent_chunk_id, fts_tokens, meta_json` | 分层切片正文：`level=0` 父块 / `level=1` 子块，Small-to-Big 靠 `parent_chunk_id`。**由 `retrieval.HybridStore` 定义** |
 | `chunks_fts` | `chunk_id UNINDEXED, doc_id UNINDEXED, fts_tokens` (FTS5) | BM25 关键词召回，与 `chunks.fts_tokens` 同一分词口径。**复用底座** |

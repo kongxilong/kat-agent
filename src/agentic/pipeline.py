@@ -138,14 +138,19 @@ class AgenticPipeline:
         def query_order(order_id: str) -> dict[str, Any]:
             return orders.get(order_id, {"error": f"未找到订单 {order_id}"})
 
-        def create_ticket(question: str, user_id: str = "default") -> dict[str, Any]:
+        def create_ticket(
+            question: str, user_id: str = "default", source: str = "tool_call"
+        ) -> dict[str, Any]:
             tid = f"T{int(time.time() * 1000) % 100000000}"
             rep = get_reporter()
-            self.store.add_turn(
-                "handoff_queue", "user", f"[{user_id}] {question}",
+            self.store.add_handoff_ticket(
+                tid,
+                question,
+                user_id=user_id,
                 session_id=rep.session_id if rep else "",
+                conversation_id=rep.conversation_id if rep else "",
                 request_id=rep.request_id if rep else "",
-                meta={"ticket_id": tid},
+                reason=source,
             )
             return {"ticket_id": tid, "status": "已创建人工工单", "question": question}
 
@@ -155,6 +160,14 @@ class AgenticPipeline:
         )
         self.registry.register(
             "create_ticket", "为无法自动解决的问题创建人工客服工单。", create_ticket,
+            parameters={
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "需要转人工的问题描述"},
+                    "user_id": {"type": "string", "description": "用户标识，默认 default"},
+                },
+                "required": ["question"],
+            },
             keywords=["工单", "人工", "投诉"],
         )
 
@@ -225,7 +238,9 @@ class AgenticPipeline:
                 cache_hit=bool(decision.cache_hit),
             )
 
-            # 闲聊 / 转人工：轻量应答，不调用复杂 Agent
+            run_interrupted = False
+            assistant_meta: dict[str, Any] = {}
+            # 闲聊 / 转人工 / 缓存：轻量应答，不调用复杂 Agent
             if decision.intent == "chitchat":
                 answer = "您好，我是 Kat Agent，有什么可以帮您？"
             elif decision.intent == "handoff":
@@ -233,7 +248,10 @@ class AgenticPipeline:
                     "create_ticket", {"question": query, "user_id": user_id}
                 )
                 if allowed:
-                    ticket = self.registry.call("create_ticket", {"question": query, "user_id": user_id})
+                    ticket = self.registry.call(
+                        "create_ticket",
+                        {"question": query, "user_id": user_id, "source": "intent_handoff"},
+                    )
                     answer = f"已为您转接人工客服，工单号：{ticket.get('ticket_id')}，请稍候。"
                 else:
                     answer = f"当前权限不允许转接人工客服：{reason}"
@@ -263,6 +281,10 @@ class AgenticPipeline:
                     ),
                 )
                 answer = run.answer
+                run_interrupted = bool(getattr(run, "interrupted", False))
+                assistant_meta = {"skills": run.selected_skills, "tools": run.selected_tools}
+                if run_interrupted:
+                    assistant_meta["interrupted"] = True
                 if use_cache and answer and not answer.startswith('{"error"'):
                     self.cache.put(decision.rewritten_query, answer)
                 if remember and answer:
@@ -270,28 +292,24 @@ class AgenticPipeline:
                         f"用户咨询：{query[:80]}", user_id=user_id,
                         conversation_id=conversation_id, kind="episode", importance=0.3,
                     )
-                self.store.add_turn(
-                    conversation_id, "assistant", answer,
-                    session_id=session_id, request_id=request_id,
-                    intent=decision.intent, rewritten_query=decision.rewritten_query,
-                    meta={"skills": run.selected_skills, "tools": run.selected_tools},
-                )
 
             cache_hit = decision.cache_hit.level if decision.cache_hit else ""
-            self.store.add_turn(
-                conversation_id, "user", query,
-                session_id=session_id, request_id=request_id,
-                intent=decision.intent,
-                rewritten_query=decision.rewritten_query, cache_hit=cache_hit,
-                latency_ms=(time.perf_counter() - t0) * 1000,
-            )
             latency_ms = (time.perf_counter() - t0) * 1000
+            # 本轮问题已得到最终答案：同一事务写入完整一轮（user -> assistant）
+            self.store.add_exchange(
+                conversation_id, query, answer,
+                session_id=session_id, request_id=request_id,
+                intent=decision.intent, rewritten_query=decision.rewritten_query,
+                cache_hit=cache_hit, latency_ms=latency_ms,
+                assistant_meta=assistant_meta,
+            )
             rep.emit(
                 "answer_final",
                 message="问答完成",
                 intent=decision.intent,
                 answer=preview(answer),
                 cache_hit=cache_hit,
+                interrupted=run_interrupted,
                 latency_ms=round(latency_ms, 2),
             )
             return PipelineResponse(
@@ -305,7 +323,7 @@ class AgenticPipeline:
                 meta={
                     "dept": dept, "user_id": user_id,
                     "conversation_id": conversation_id, "session_id": session_id,
-                    "request_id": request_id,
+                    "request_id": request_id, "interrupted": run_interrupted,
                 },
                 run_id=rep.run_id,
                 session_id=session_id,

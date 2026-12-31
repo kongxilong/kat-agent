@@ -12,7 +12,7 @@
 | 来源 | 数据位置 | 说明 |
 | --- | --- | --- |
 | 当前会话 | CLI 进程中的 `session_id` / `conversation_id` | 即使尚未提问落库或写日志也可见 |
-| SQLite 记忆 | `conversations` / `turns` / `memories` / `tool_audit`（`LocalStore.list_sessions()`） | 统计轮次数、长期记忆数、工具调用数，并还原 `conversation_id` 与标题 |
+| SQLite 记忆 | `conversations` / `turns` / `memories` / `tool_audit`（`LocalStore.list_sessions()`）；转人工另见 `handoff_tickets` | 统计轮次数、长期记忆数、工具调用数，并还原 `conversation_id` 与标题 |
 | 运行日志 | `<log_dir>/<session_id>/` | 兼容日志被清理但记忆仍在、或只有日志没有记忆的会话 |
 
 `/sessions` 每条记录展示来源标签、轮次/记忆数、业务会话 `conversation_id` 与日志目录；`--source all|current|memory|log` 可过滤。脚本化查询用 `sessions` 子命令（支持 `--json`、`--source`、`--user-id`）：

@@ -42,6 +42,11 @@ TABLE_DOCS: dict[str, dict[str, str]] = {
         "columns": "id(PK), conversation_id, session_id, request_id, role, content, intent, rewritten_query, cache_hit, latency_ms, meta_json, created_at",
         "usage": "记录每轮原始输入/回答、所属会话/请求 ID、意图分类、改写结果、缓存命中与耗时，供多轮改写和审计。",
     },
+    "handoff_tickets": {
+        "role": "MySQL mock · 转人工工单记录",
+        "columns": "id(PK), ticket_id(UNIQUE), session_id, conversation_id, request_id, user_id, question, reason, status, meta_json, created_at",
+        "usage": "独立记录用户转人工的场景与工单信息（意图转人工 / 模型调用 create_ticket），不写入 turns 短期记忆。",
+    },
     "documents": {
         "role": "MySQL mock · 知识文档台账",
         "columns": "doc_id(PK), title, source, owner_dept, acl_json, lang, content_hash, status, version, created_at, updated_at",
@@ -132,6 +137,22 @@ def ddl(dim: int = 512) -> str:
         created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_turns_conv ON turns(conversation_id, id);
+    CREATE TABLE IF NOT EXISTS handoff_tickets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ticket_id TEXT NOT NULL UNIQUE,
+        session_id TEXT NOT NULL DEFAULT '',
+        conversation_id TEXT NOT NULL DEFAULT '',
+        request_id TEXT NOT NULL DEFAULT '',
+        user_id TEXT NOT NULL DEFAULT 'default',
+        question TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'open',
+        meta_json TEXT NOT NULL DEFAULT '{{}}',
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_handoff_tickets_session ON handoff_tickets(session_id);
+    CREATE INDEX IF NOT EXISTS idx_handoff_tickets_request ON handoff_tickets(request_id);
+    CREATE INDEX IF NOT EXISTS idx_handoff_tickets_conv ON handoff_tickets(conversation_id);
 
     -- ===== MySQL mock：任务 / 记忆 / 日志 =====
     CREATE TABLE IF NOT EXISTS ingest_jobs (

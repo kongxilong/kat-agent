@@ -228,6 +228,58 @@ class LocalStore(LockedMethodsMixin):
         self.conn.commit()
         return cur.lastrowid
 
+    def add_exchange(
+        self,
+        conversation_id: str,
+        query: str,
+        answer: str,
+        *,
+        session_id: str = "",
+        request_id: str = "",
+        intent: str = "",
+        rewritten_query: str = "",
+        cache_hit: str = "",
+        latency_ms: float = 0.0,
+        user_meta: dict[str, Any] | None = None,
+        assistant_meta: dict[str, Any] | None = None,
+    ) -> tuple[int, int]:
+        """在一次事务中写入完整一轮对话：先 user 问题，再 assistant 回答。
+
+        仅在整轮问题得到最终答案后调用，保证：
+        - ``turns`` 中 user 轮次 id 小于 assistant 轮次，历史顺序为「问 -> 答」；
+        - 会话 upsert 与两条轮次同一事务提交，任一步失败全部回滚，不产生半轮记录。
+        返回 ``(user_turn_id, assistant_turn_id)``。
+        """
+        ts = now_iso()
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO conversations (id, user_id, title, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at""",
+                (conversation_id, "default", "", ts, ts),
+            )
+            user_cur = self.conn.execute(
+                """INSERT INTO turns (conversation_id, session_id, request_id, role, content,
+                   intent, rewritten_query, cache_hit, latency_ms, meta_json, created_at)
+                   VALUES (?, ?, ?, 'user', ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    conversation_id, session_id, request_id, query,
+                    intent, rewritten_query, cache_hit, latency_ms,
+                    json.dumps(user_meta or {}, ensure_ascii=False), ts,
+                ),
+            )
+            assistant_cur = self.conn.execute(
+                """INSERT INTO turns (conversation_id, session_id, request_id, role, content,
+                   intent, rewritten_query, cache_hit, latency_ms, meta_json, created_at)
+                   VALUES (?, ?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    conversation_id, session_id, request_id, answer,
+                    intent, rewritten_query, cache_hit, 0.0,
+                    json.dumps(assistant_meta or {}, ensure_ascii=False), ts,
+                ),
+            )
+        return int(user_cur.lastrowid), int(assistant_cur.lastrowid)
+
     def get_turns(
         self, conversation_id: str, limit: int | None = None, role: str | None = None
     ) -> list[dict[str, Any]]:
@@ -515,10 +567,63 @@ class LocalStore(LockedMethodsMixin):
         ).fetchall()
         return [dict(r) for r in rows]
 
+    # ---------- MySQL mock：转人工工单 ----------
+    def add_handoff_ticket(
+        self,
+        ticket_id: str,
+        question: str,
+        *,
+        user_id: str = "default",
+        session_id: str = "",
+        conversation_id: str = "",
+        request_id: str = "",
+        reason: str = "",
+        status: str = "open",
+        meta: dict[str, Any] | None = None,
+    ) -> int:
+        """记录一次转人工工单（独立表，不写入 turns 短期记忆）。"""
+        cur = self.conn.execute(
+            """INSERT INTO handoff_tickets (ticket_id, session_id, conversation_id,
+               request_id, user_id, question, reason, status, meta_json, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                ticket_id, session_id, conversation_id, request_id, user_id,
+                question, reason, status,
+                json.dumps(meta or {}, ensure_ascii=False), now_iso(),
+            ),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def list_handoff_tickets(
+        self,
+        *,
+        session_id: str = "",
+        request_id: str = "",
+        conversation_id: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM handoff_tickets"
+        clauses: list[str] = []
+        params: list[Any] = []
+        for column, value in (
+            ("session_id", session_id),
+            ("request_id", request_id),
+            ("conversation_id", conversation_id),
+        ):
+            if value:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
     def stats(self) -> dict[str, Any]:
         tables = [
-            "cache_kv", "cache_vec_meta", "conversations", "turns", "documents",
-            "chunks", "ingest_jobs", "memories", "maintenance_log", "tool_audit",
+            "cache_kv", "cache_vec_meta", "conversations", "turns", "handoff_tickets",
+            "documents", "chunks", "ingest_jobs", "memories", "maintenance_log", "tool_audit",
         ]
         out = {"db_path": str(self.db_path), "dim": self.dim}
         for t in tables:

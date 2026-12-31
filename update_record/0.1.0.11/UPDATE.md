@@ -1,15 +1,9 @@
 # 版本 0.1.0.11 更新记录
 
 - **日期**：2026-12-31
-- **需求**：分析 Yunjue-Agent 的 agent CLI 中 `react.py` / `nodes.py` 的 async 用法，评估 kat-agent 是否有必要引入 async；针对目前无流式输出导致等待时间长的问题优化性能与体验。
+- **需求**：评估 kat-agent 是否有必要引入 async；针对目前无流式输出导致等待时间长的问题优化性能与体验。
 
-## 对比分析结论
-
-### Yunjue-Agent 的 async 用途
-
-- `src/agents/react.py`：`ReActAgent` 的图节点（`call_model` / `call_tools`）本身是同步函数（`invoke` / `ToolNode.invoke`），对外提供 `invoke`、`stream` 与 `astream` 包装；真正的 async 出现在 `enhance_tools`：用 `asyncio.gather` 并发调用多个 `tool_analyze_llm.ainvoke` 和多个 `tool_enhancement` 子任务，节点里通过 `asyncio.run(...)` 驱动；`executor_node` 用 `ReActAgent.astream(stream_mode="values")` 取状态快照并通过 `get_stream_writer()` 推送到外层图。
-- `src/core/nodes.py`：`manager_node` / `tool_developer_node` / `integrator_node` / `executor_node` 都是 async 节点；async 主要用于 `asyncio.gather` 并发执行多个独立 LLM 判定、并发构建/增强工具，以及 LangGraph `astream(stream_mode=["custom","updates"])` 的节点级事件流；CLI 消费事件流逐段打印状态更新与 Spinner，并非 token 级逐字输出。
-- 结论：它的 async 是为**多任务 I/O 并发 + 节点级进度事件流**服务，而不是单轮对话的 token 延迟优化。
+## 分析结论
 
 ### kat-agent 是否需要整体 async
 

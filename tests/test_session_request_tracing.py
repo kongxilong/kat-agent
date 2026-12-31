@@ -150,9 +150,10 @@ def test_new_session_can_resume_old_conversation(tmp_path):
         )
         assert r1.session_id != r2.session_id
         assert r1.conversation_id == r2.conversation_id == "sess_old"
-        # 闲聊分支每轮记 1 条 user turn；两条都落在同一业务会话下
+        # 闲聊分支同样在回答完成后写入完整一轮（user + assistant）
         turns = store.get_turns("sess_old")
-        assert len(turns) == 2
+        assert len(turns) == 4
+        assert [t["role"] for t in turns] == ["user", "assistant", "user", "assistant"]
         assert {t["session_id"] for t in turns} == {"sess_old", "sess_new"}
 
 

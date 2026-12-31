@@ -57,6 +57,8 @@
 ### 3. 记忆系统与上下文管理（`memory/`）
 
 - 短期记忆 = `turns` 表最近 N 轮；长期记忆 = `memories` 表。
+- 写入策略：只有 `AgenticPipeline.handle()` 在一轮问题得到最终答案后统一写记忆——`store.add_exchange()` 单事务按 `user -> assistant` 顺序写入完整轮次（QA/闲聊/缓存命中/转人工一致）；多轮改写、模型摘要、意图路由与 Harness 工具循环等中间环节不写 `turns`；中断回答在 assistant `meta_json` 标记 `interrupted=true`；运行异常则不落库。
+- 转人工工单独立落 `handoff_tickets` 表（`reason` 区分意图转人工/模型调用工具），不复用 `turns`。
 - 艾宾浩斯：`R = (1 + t/S)^-1`，复习提升稳定性 `S`；`maintain` 定期衰减、淘汰低可提取度/超期记忆并清理过期缓存。
 - 上下文预算递进：遗忘低重要度记忆 → 截断历史 → 摘要被丢弃轮次；CRAG 由 `crag_reflect` 工具提供知识评估与改写再检索。
 
