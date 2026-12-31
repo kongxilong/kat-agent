@@ -50,4 +50,5 @@ legacy/
 *.db*
 *.sqlite*
 data/logs/
+data/skills
 agentic_events.jsonl
