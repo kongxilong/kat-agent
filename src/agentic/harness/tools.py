@@ -15,10 +15,12 @@ import contextvars
 import inspect
 import json
 import logging
+import re
 import time
+import types as pytypes
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Annotated, Any, Callable, Dict, List, Literal, Mapping, Sequence, Union, get_args, get_origin, get_type_hints
 
 from ..config import AgenticConfig
 from ..io_log import record_io
@@ -369,29 +371,194 @@ def mcp_adapter(spec: ToolSpec, args: dict[str, Any]) -> Any:
     return client.call_tool_text(remote_tool, args)
 
 
-def _infer_schema(fn: Callable[..., Any]) -> dict[str, Any]:
-    """从函数签名与类型注解推断简易 JSON Schema（兼容 PEP 563 字符串注解）。"""
-    sig = inspect.signature(fn)
-    py_to_json = {
-        str: "string", int: "integer", float: "number",
-        bool: "boolean", dict: "object", list: "array",
+_PY_TO_JSON = {
+    str: "string", int: "integer", float: "number",
+    bool: "boolean", dict: "object", list: "array",
+}
+_DOC_PARAM_RE = re.compile(r"^(?:-\s*)?(\w+)\s*(?:\([^)]*\))?\s*[:：]\s*(.+)$")
+_DOC_ARGS_HEADER_RE = re.compile(r"^(Args|Arguments|Parameters|参数)\s*[:：]?\s*$")
+_DOC_NEXT_SECTION_RE = re.compile(
+    r"^(Returns|Raises|Yields|Examples|Notes|See Also|返回|异常|示例|注意)\s*[:：]?\s*$"
+)
+
+
+def _split_top_level(text: str) -> list[str]:
+    """按顶层逗号切分（忽略 [] () 引号内部），用于解析泛型字符串注解。"""
+    parts: list[str] = []
+    depth = 0
+    quote = ""
+    buf: list[str] = []
+    for ch in text:
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in "'\"":
+            quote = ch
+            buf.append(ch)
+        elif ch in "[(":
+            depth += 1
+            buf.append(ch)
+        elif ch in "])":
+            depth -= 1
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf).strip())
+    return [p for p in parts if p]
+
+
+def _string_annotation_schema(raw: str) -> dict[str, Any]:
+    """解析字符串化注解（PEP 563 / 前向引用）为简版 JSON Schema。"""
+    text = raw.strip().strip("'\"")
+    low = text.lower()
+    if low in ("none", "nonetype"):
+        return {"type": "string"}
+    if low.startswith("optional[") and text.endswith("]"):
+        return _string_annotation_schema(text[len("optional["):-1])
+    if low.startswith("annotated[") and text.endswith("]"):
+        parts = _split_top_level(text[len("annotated["):-1])
+        schema = _string_annotation_schema(parts[0]) if parts else {"type": "string"}
+        for meta in parts[1:]:
+            m = meta.strip().strip("'\"")
+            if m and not m.startswith(("Field", "field")):
+                schema.setdefault("description", m)
+        return schema
+    if low.startswith("literal[") and text.endswith("]"):
+        values = [v.strip().strip("'\"") for v in _split_top_level(text[len("literal["):-1])]
+        return {"type": "string", "enum": values}
+    if low.startswith(("list[", "sequence[", "tuple[", "set[")) and text.endswith("]"):
+        items = _split_top_level(text[text.index("[") + 1:-1])
+        schema: dict[str, Any] = {"type": "array"}
+        if items:
+            schema["items"] = _string_annotation_schema(items[0])
+        return schema
+    if low.startswith(("dict[", "mapping[")):
+        return {"type": "object"}
+    if "|" in text:
+        for part in text.split("|"):
+            if part.strip().lower() not in ("none", "nonetype"):
+                return _string_annotation_schema(part)
+    simple = {
+        "str": "string", "int": "integer", "float": "number", "bool": "boolean",
+        "dict": "object", "list": "array", "any": "string",
+        "list[str]": "array",
     }
-    name_to_json = {v.__name__: k for v, k in py_to_json.items()}
+    return {"type": simple.get(low, "string")}
+
+
+def _annotation_schema(ann: Any) -> dict[str, Any]:
+    """把类型注解转为 JSON Schema 片段（支持 Annotated/Optional/Literal/容器）。"""
+    if ann is inspect.Parameter.empty or ann is Any:
+        return {"type": "string"}
+    if isinstance(ann, str):
+        return _string_annotation_schema(ann)
+    origin = get_origin(ann)
+    if origin is Annotated:
+        args = get_args(ann)
+        schema = _annotation_schema(args[0]) if args else {"type": "string"}
+        for meta in args[1:]:
+            if isinstance(meta, str) and meta.strip():
+                schema.setdefault("description", meta.strip())
+        return schema
+    if origin is Literal:
+        values = list(get_args(ann))
+        schema = {"type": "string"}
+        if values:
+            jtype = _PY_TO_JSON.get(type(values[0]))
+            if jtype:
+                schema["type"] = jtype
+            schema["enum"] = values
+        return schema
+    if origin in (Union, pytypes.UnionType):
+        args = [a for a in get_args(ann) if a is not type(None)]
+        return _annotation_schema(args[0]) if args else {"type": "string"}
+    if origin in (list, List, Sequence, tuple, set, frozenset):
+        args = get_args(ann)
+        schema = {"type": "array"}
+        if args:
+            schema["items"] = _annotation_schema(args[0])
+        return schema
+    if origin in (dict, Dict, Mapping):
+        return {"type": "object"}
+    jtype = _PY_TO_JSON.get(ann)
+    if jtype:
+        return {"type": jtype}
+    return {"type": "string"}
+
+
+def _parse_docstring_params(doc: str) -> dict[str, str]:
+    """从 docstring 解析参数说明，支持 Google 风格 Args: 与 Sphinx :param:。"""
+    if not doc:
+        return {}
+    out: dict[str, str] = {}
+    for m in re.finditer(r":param\s+\w+\s+(\w+)\s*:\s*(.+)", doc):
+        out[m.group(1).strip()] = m.group(2).strip()
+    lines = doc.splitlines()
+    in_args = False
+    cur: str | None = None
+    for line in lines:
+        stripped = line.strip()
+        if _DOC_ARGS_HEADER_RE.match(stripped):
+            in_args = True
+            cur = None
+            continue
+        if not in_args:
+            continue
+        if not stripped:
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            in_args = False
+            cur = None
+            if _DOC_NEXT_SECTION_RE.match(stripped):
+                continue
+            continue
+        m = _DOC_PARAM_RE.match(stripped)
+        if m:
+            cur = m.group(1)
+            out[cur] = m.group(2).strip()
+        elif cur:
+            out[cur] = (out[cur] + " " + stripped).strip()
+    return out
+
+
+def _safe_type_hints(fn: Callable[..., Any]) -> dict[str, Any]:
+    try:
+        return get_type_hints(fn, include_extras=True)
+    except Exception:  # noqa: BLE001 - 无法解析时回退原始注解
+        return {}
+
+
+def _infer_schema(fn: Callable[..., Any]) -> dict[str, Any]:
+    """从函数签名、类型注解与 docstring 推断 JSON Schema（兼容 PEP 563 字符串注解）。
+
+    参数描述来源优先级：``Annotated[T, "desc"]`` 元数据 > docstring 参数说明；
+    支持 Optional/Union/Annotated/Literal/list/dict 等常见注解，并标记 required/default。
+    """
+    sig = inspect.signature(fn)
+    hints = _safe_type_hints(fn)
+    doc = inspect.getdoc(fn) or ""
+    doc_params = _parse_docstring_params(doc)
     props: dict[str, Any] = {}
     required: list[str] = []
     for pname, param in sig.parameters.items():
         if pname == "self":
             continue
-        ann = param.annotation
-        if ann is inspect.Parameter.empty:
-            jtype = "string"
-        elif isinstance(ann, str):
-            jtype = name_to_json.get(ann.strip().lower(), "string")
-        else:
-            jtype = py_to_json.get(ann, "string")
-        prop: dict[str, Any] = {"type": jtype}
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        ann = hints.get(pname, param.annotation)
+        prop = _annotation_schema(ann)
         if param.default is not inspect.Parameter.empty and param.default is not None:
             prop["default"] = param.default
+        desc = doc_params.get(pname, "")
+        if desc and not prop.get("description"):
+            prop["description"] = desc
         props[pname] = prop
         if param.default is inspect.Parameter.empty:
             required.append(pname)

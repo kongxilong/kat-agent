@@ -136,6 +136,11 @@ class AgenticPipeline:
         }
 
         def query_order(order_id: str) -> dict[str, Any]:
+            """根据订单号查询订单状态与物流信息。
+
+            Args:
+                order_id: 订单编号，例如 ORD1001。
+            """
             return orders.get(order_id, {"error": f"未找到订单 {order_id}"})
 
         def create_ticket(

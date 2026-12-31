@@ -132,7 +132,8 @@ def test_system_prompt_pure_and_single_user_message_contains_tagged_context(cfg)
     content = user_msgs[0]["content"]
     assert "<user_memory>\n- [preference] 用户偏好中文\n</user_memory>" in content
     assert "<skills>" in content and "技能正文：按流程申请" in content and "</skills>" in content
-    assert "<tools>" in content and "echo" in content and "</tools>" in content
+    # 工具走 OpenAI tools 协议，不再拼进 user 消息
+    assert "<tools>" not in content
     assert content.rstrip().endswith("用户最新query: 年假怎么申请？")
 
 
@@ -158,7 +159,7 @@ def test_multi_user_history_places_tagged_context_right_after_system(cfg):
     context = msgs[1]["content"]
     assert "<user_memory>" in context and "</user_memory>" in context
     assert "用户偏好中文" in context
-    assert "<tools>" in context and "echo" in context
+    assert "<tools>" not in context
     # 历史消息保持在上下文之后
     assert msgs[2] == {"role": "user", "content": "上一轮问题"}
     assert msgs[3] == {"role": "assistant", "content": "上一轮回答"}

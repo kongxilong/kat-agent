@@ -29,6 +29,13 @@ def register_knowledge_tools(
     ingestor = ingestor or KnowledgeIngestor(registry.cfg, registry.store)
 
     def knowledge_search(query: str, top_k: int = 5, dept: str = "") -> dict[str, Any]:
+        """在内部知识库中做混合检索，返回最相关文档片段。
+
+        Args:
+            query: 要在知识库中检索的完整问题或关键词。
+            top_k: 返回的文档片段数量，默认 5。
+            dept: 部门过滤条件；留空表示不按部门过滤。
+        """
         hits = retriever.search(query, top_k=top_k, dept=dept or None)
         return {
             "answer": retriever.hits_to_context(hits) or "未检索到相关资料。",
@@ -40,9 +47,23 @@ def register_knowledge_tools(
         }
 
     def crag_reflect(query: str, top_k: int = 5, dept: str = "") -> dict[str, Any]:
+        """带自反思的知识检索：评估证据相关性，必要时改写查询再检索。
+
+        Args:
+            query: 需要评估与检索的问题。
+            top_k: 每位候选查询检索的文档片段数量，默认 5。
+            dept: 部门过滤条件；留空表示不按部门过滤。
+        """
         return crag.reflect(query, top_k=top_k, dept=dept or None).to_dict()
 
     def knowledge_ingest(path: str, mode: str = "incremental", dept: str = "") -> dict[str, Any]:
+        """离线知识入库：对指定目录/文件做切片与索引。
+
+        Args:
+            path: 要入库的本地目录或文件路径。
+            mode: 入库模式：incremental（增量，默认）或 full（全量重建）。
+            dept: 文档所属部门；留空表示通用文档。
+        """
         report = ingestor.ingest_dir(path, mode=mode, dept=dept or None)
         return {
             "job_id": report.job_id, "added": report.added, "updated": report.updated,

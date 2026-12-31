@@ -392,9 +392,15 @@ class AgentRuntime:
         self,
         skills: list[Skill],
         memories: list[dict[str, Any]],
-        tool_names: list[str],
+        tool_names: list[str] | None = None,
     ) -> list[str]:
-        """把动态上下文组装为带标签的 user 消息片段。"""
+        """把动态上下文组装为带标签的 user 消息片段。
+
+        只包含 ``<user_memory>`` 与 ``<skills>``；工具列表与入参 Schema 统一走
+        OpenAI 协议顶层 ``tools`` 字段（``ChatOpenAI.bind_tools(schemas)``），
+        不再重复写进 user 消息。``tool_names`` 参数仅为兼容旧调用保留。
+        """
+        _ = tool_names
         blocks: list[str] = []
         if memories:
             lines = [
@@ -408,12 +414,6 @@ class AgentRuntime:
             skill_blocks = [f"### {s.name}\n{s.content}" for s in skills if s.content]
             if skill_blocks:
                 blocks.append("<skills>\n" + "\n\n".join(skill_blocks) + "\n</skills>")
-        if tool_names:
-            blocks.append(
-                "<tools>\n"
-                + ", ".join(tool_names)
-                + "\n调用工具后依据返回结果作答，不要臆造工具输出。\n</tools>"
-            )
         return blocks
 
     def _build_messages(
@@ -426,7 +426,7 @@ class AgentRuntime:
         tool_names: list[str],
         base_prompt: str = "",
     ) -> list[dict[str, Any]]:
-        """组装模型入参：system 只放角色；记忆/技能/工具/最新问题全部放 user 消息。
+        """组装模型入参：system 只放角色；记忆/技能/最新问题放 user 消息，工具走 OpenAI tools 协议。
 
         消息顺序固定为 ``system -> [上下文 user] -> 历史消息 -> 最新 user``：
 

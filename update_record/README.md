@@ -18,3 +18,5 @@
 | [0.1.0.12](0.1.0.12/UPDATE.md) | 2026-12-31 | 修正短期记忆写入：`add_exchange` 单事务按 `user -> assistant` 写完整轮次、覆盖 QA/缓存/闲聊/转人工；中断标记 `interrupted`；转人工工单独立落 `handoff_tickets` 表 |
 | [0.1.0.13](0.1.0.13/UPDATE.md) | 2026-12-31 | 长期记忆增加相关性精排与阈值过滤、引用次数/最近引用时间统计；Prompt 改为 System 纯角色，记忆/技能/工具以 `<user_memory>/<skills>/<tools>` 标签放入 user 消息 |
 | [0.1.0.14](0.1.0.14/UPDATE.md) | 2026-12-31 | Prompt 动态上下文位置修正：`<user_memory>/<skills>/<tools>` 紧跟 system prompt、位于所有历史用户消息之前 |
+| [0.1.0.15](0.1.0.15/UPDATE.md) | 2026-12-31 | 工具描述与入参 Schema 补全：参数推断支持 docstring/Annotated/Literal/容器，OpenAI tools 协议携带完整 description+parameters，`<tools>` 文本块同步展示描述与参数说明 |
+| [0.1.0.16](0.1.0.16/UPDATE.md) | 2026-12-31 | tools 统一走 OpenAI 顶层 `tools` 协议字段，移除 user 消息中的 `<tools>` 文本块，避免重复注入 |
