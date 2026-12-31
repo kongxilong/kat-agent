@@ -235,3 +235,74 @@ def test_runtime_restores_sigint_after_run_and_on_error(tmp_path, monkeypatch):
     finally:
         rt.interrupt.restore()
         reset_reporter(tok)
+
+def test_root_trees_limits_filters_and_keeps_children(tmp_path):
+    """默认只取少量根 Trace；limit 按最新根截断；session/filter 与孤儿根处理正确。"""
+    store = LocalTraceStore(tmp_path / "traces.sqlite")
+    for i in range(7):
+        rid = f"root{i}"
+        store.create_run(
+            rid, name="chain", run_type="chain",
+            start_time=f"2026-12-30T11:50:{10 + i:02d}.000+00:00",
+            session_id="s_a" if i % 2 == 0 else "s_b", request_id=f"req{i}",
+        )
+        store.create_run(
+            f"child{i}", parent_run_id=rid, name=f"child{i}", run_type="llm",
+            start_time=f"2026-12-30T11:50:{10 + i:02d}.100+00:00",
+            session_id="s_a" if i % 2 == 0 else "s_b", request_id=f"req{i}",
+        )
+        store.finish_run(f"child{i}", status="success", latency_ms=1.0)
+        store.finish_run(rid, status="success", latency_ms=2.0)
+    # 孤儿节点（parent 不存在）也应视为根
+    store.create_run("orphan", parent_run_id="gone", name="orphan", run_type="chain",
+                     start_time="2026-12-30T11:51:00.000+00:00", session_id="s_c")
+    store.finish_run("orphan", status="success", latency_ms=1.0)
+
+    roots = store.root_trees()  # 默认 5 个
+    assert len(roots) == 5
+    assert [r["run_id"] for r in roots] == ["orphan", "root6", "root5", "root4", "root3"]
+    newest = roots[1]
+    assert [c["run_id"] for c in newest["children"]] == ["child6"]
+    assert newest["trace_id"] == "root6" and newest["children"][0]["trace_id"] == "root6"
+
+    two = store.root_trees(limit=2)
+    assert [r["run_id"] for r in two] == ["orphan", "root6"]
+    assert len(two[1]["children"]) == 1
+
+    by_session = store.root_trees(limit=10, session_id="s_a")
+    assert [r["run_id"] for r in by_session] == ["root6", "root4", "root2", "root0"]
+    by_request = store.root_trees(limit=10, request_id="req3")
+    assert [r["run_id"] for r in by_request] == ["root3"]
+    assert len(by_request[0]["children"]) == 1
+
+    # 按任意节点（完整 run_id）可定位到完整 Trace
+    located = store.trace_by_run("child2")
+    assert len(located) == 1 and located[0]["run_id"] == "root2"
+    assert located[0]["children"][0]["run_id"] == "child2"
+    assert store.trace_by_run("not-exists") == []
+
+
+def test_trace_ui_shows_full_ids_and_small_default_limit():
+    """页面默认只加载最近 5 个请求，且 trace/run/parent/session/request ID 全量展示不截断。"""
+    from src.agentic.tracing import _HTML
+
+    assert "shortId" not in _HTML
+    assert '<option value="5" selected>最近 5 个请求</option>' in _HTML
+    assert "trace=<a onclick=\"focusTrace('${esc(trace)}')\">${esc(trace||'-')}</a>" in _HTML
+    assert "run=<a onclick=\"focusTrace('${esc(n.run_id||'')}')\">${esc(n.run_id||'-')}</a>" in _HTML
+    assert "session=${esc(n.session_id||'-')} req=${esc(n.request_id||'-')}" in _HTML
+    assert "parent=${esc(n.parent_run_id)}" in _HTML
+    assert "slice(0," not in _HTML
+
+
+def test_format_tree_uses_full_ids(tmp_path):
+    store = LocalTraceStore(tmp_path / "traces.sqlite")
+    store.create_run("root-full-id-1234567890", name="chain", run_type="chain")
+    store.create_run("child-full-id-0987654321", parent_run_id="root-full-id-1234567890",
+                     name="echo", run_type="tool")
+    store.finish_run("child-full-id-0987654321", status="success", latency_ms=1.0)
+    store.finish_run("root-full-id-1234567890", status="success", latency_ms=2.0)
+    text = "\n".join(format_tree(store.get_run_tree("root-full-id-1234567890")))
+    assert "trace=root-full-id-1234567890" in text
+    assert "run=root-full-id-1234567890" in text
+    assert "run=child-full-id-0987654321" in text

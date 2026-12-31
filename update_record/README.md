@@ -20,3 +20,4 @@
 | [0.1.0.14](0.1.0.14/UPDATE.md) | 2026-12-31 | Prompt 动态上下文位置修正：`<user_memory>/<skills>/<tools>` 紧跟 system prompt、位于所有历史用户消息之前 |
 | [0.1.0.15](0.1.0.15/UPDATE.md) | 2026-12-31 | 工具描述与入参 Schema 补全：参数推断支持 docstring/Annotated/Literal/容器，OpenAI tools 协议携带完整 description+parameters，`<tools>` 文本块同步展示描述与参数说明 |
 | [0.1.0.16](0.1.0.16/UPDATE.md) | 2026-12-31 | tools 统一走 OpenAI 顶层 `tools` 协议字段，移除 user 消息中的 `<tools>` 文本块，避免重复注入 |
+| [0.1.0.17](0.1.0.17/UPDATE.md) | 2026-12-31 | `/traces --serve` 加载优化：递归 CTE 替代逐棵树全表扫描、默认加载 5 个请求；UI 完整展示全部 ID，不截断 |

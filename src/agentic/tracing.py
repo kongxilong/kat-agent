@@ -300,40 +300,113 @@ class LocalTraceStore:
             cur = parent
         return run_id
 
+    @staticmethod
+    def _assemble_forest(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """把按 start_time 升序返回的扁平 Run 列表组装成 parent -> children 字典。"""
+        by_id: dict[str, dict[str, Any]] = {
+            r["run_id"]: {**r, "children": []} for r in rows
+        }
+        for r in rows:
+            pid = str(r.get("parent_run_id") or "")
+            parent = by_id.get(pid)
+            if pid and parent is not None and pid != r["run_id"]:
+                parent["children"].append(by_id[r["run_id"]])
+        return by_id
+
+    def _rows_for_tree(
+        self, con: sqlite3.Connection, root_ids: list[str]
+    ) -> list[dict[str, Any]]:
+        """单次递归 CTE 查出若干 root 的完整子树，替代逐棵树的全表扫描。"""
+        ids = [str(rid) for rid in root_ids if rid]
+        if not ids:
+            return []
+        placeholders = ", ".join("?" for _ in ids)
+        sql = f"""
+            WITH RECURSIVE tree(run_id) AS (
+                SELECT run_id FROM runs WHERE run_id IN ({placeholders})
+                UNION
+                SELECT r.run_id FROM runs r
+                JOIN tree t ON r.parent_run_id = t.run_id
+            )
+            SELECT r.* FROM runs r
+            JOIN tree t ON r.run_id = t.run_id
+            ORDER BY r.start_time ASC
+        """
+        return [self._row_to_dict(r) for r in con.execute(sql, ids)]
+
+    def _trace_root_of(self, con: sqlite3.Connection, run_id: str) -> str | None:
+        """沿 parent_run_id 向上找到 trace 根节点；run 不存在时返回 None。"""
+        sql = """
+            WITH RECURSIVE up(run_id, parent_run_id, depth) AS (
+                SELECT run_id, parent_run_id, 0 FROM runs WHERE run_id=?
+                UNION ALL
+                SELECT r.run_id, r.parent_run_id, up.depth + 1
+                FROM runs r JOIN up ON r.run_id = up.parent_run_id
+                WHERE up.depth < 200
+            )
+            SELECT run_id FROM up ORDER BY depth DESC LIMIT 1
+        """
+        row = con.execute(sql, (run_id,)).fetchone()
+        return str(row[0]) if row is not None else None
+
     def get_run_tree(self, run_id: str) -> dict[str, Any] | None:
+        """以 run_id 为根返回其向下子树（trace_id 标注为所属完整 Trace 的根节点）。"""
         with self._lock, self._connect() as con:
-            rows = [self._row_to_dict(r) for r in con.execute(
-                "SELECT * FROM runs ORDER BY start_time ASC"
-            )]
-        by_id = {r["run_id"]: {**r, "children": []} for r in rows}
+            trace_root = self._trace_root_of(con, run_id)
+            if trace_root is None:
+                return None
+            rows = self._rows_for_tree(con, [run_id])
+        by_id = self._assemble_forest(rows)
         node = by_id.get(run_id)
         if node is None:
             return None
-        for r in rows:
-            parent = by_id.get(r.get("parent_run_id") or "")
-            if parent is not None and r["run_id"] != run_id:
-                parent["children"].append(by_id[r["run_id"]])
-        return self._annotate_tree(node, self._trace_root_id(run_id, rows))
+        return self._annotate_tree(node, trace_root)
 
     def trace_by_run(self, run_id: str) -> list[dict[str, Any]]:
         """按任意 run_id 定位其所属的完整 Trace 树（用于页面点击 run/trace 追踪）。"""
         with self._lock, self._connect() as con:
-            rows = [self._row_to_dict(r) for r in con.execute(
-                "SELECT run_id, parent_run_id FROM runs"
-            )]
-        if not any(r["run_id"] == run_id for r in rows):
+            trace_root = self._trace_root_of(con, run_id)
+        if trace_root is None:
             return []
-        root = self._trace_root_id(run_id, rows)
-        tree = self.get_run_tree(root)
+        tree = self.get_run_tree(trace_root)
         return [tree] if tree else []
 
-    def root_trees(self, *, limit: int = 20, session_id: str = "",
+    def root_trees(self, *, limit: int = 5, session_id: str = "",
                    request_id: str = "") -> list[dict[str, Any]]:
-        all_rows = self.list_runs(limit=10000, session_id=session_id, request_id=request_id)
-        ids = {r["run_id"] for r in all_rows}
-        roots = [r for r in all_rows if not r.get("parent_run_id")
-                 or r["parent_run_id"] not in ids][:limit]
-        return [t for t in (self.get_run_tree(r["run_id"]) for r in roots) if t]
+        """返回最近 ``limit`` 个顶层 Trace 树。
+
+        只查根 Run（无父节点或父节点已不存在），再用一次递归 CTE 批量取这些根
+        的子树，避免旧实现「取 10000 条 + 每棵树一次全表扫描」导致的加载缓慢。
+        """
+        limit = max(0, int(limit))
+        if limit == 0:
+            return []
+        clauses = [
+            "(r.parent_run_id = '' OR r.parent_run_id IS NULL OR NOT EXISTS ("
+            "SELECT 1 FROM runs p WHERE p.run_id = r.parent_run_id))"
+        ]
+        params: list[Any] = []
+        if session_id:
+            clauses.append("r.session_id = ?")
+            params.append(session_id)
+        if request_id:
+            clauses.append("r.request_id = ?")
+            params.append(request_id)
+        params.append(limit)
+        roots_sql = (
+            f"SELECT r.run_id FROM runs r WHERE {' AND '.join(clauses)} "
+            "ORDER BY r.start_time DESC LIMIT ?"
+        )
+        with self._lock, self._connect() as con:
+            root_ids = [str(r[0]) for r in con.execute(roots_sql, params)]
+            rows = self._rows_for_tree(con, root_ids)
+        by_id = self._assemble_forest(rows)
+        out: list[dict[str, Any]] = []
+        for rid in root_ids:
+            node = by_id.get(rid)
+            if node is not None:
+                out.append(self._annotate_tree(node, rid))
+        return out
 
     def stats(self) -> dict[str, Any]:
         with self._lock, self._connect() as con:
@@ -662,7 +735,7 @@ main{padding:16px 20px}
 .ms{color:var(--ok);font-variant-numeric:tabular-nums}
 .time{color:var(--dim);font-variant-numeric:tabular-nums}
 .tokens{color:var(--warn);font-variant-numeric:tabular-nums}
-.ids{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:4px;font-size:11px;color:var(--dim)}
+.ids{display:flex;gap:6px 14px;align-items:flex-start;flex-wrap:wrap;margin-top:4px;font-size:11px;color:var(--dim);word-break:break-all;line-height:1.6}
 .ids a{color:var(--accent);cursor:pointer;text-decoration:none}
 .ids a:hover{text-decoration:underline}
 pre{margin:8px 0 0;padding:8px;background:#0d1117;border:1px solid var(--line);border-radius:4px;
@@ -674,13 +747,12 @@ details{margin-top:6px} summary{cursor:pointer;color:var(--accent)}
 <input id="rid" placeholder="request_id">
 <input id="tid" placeholder="trace / run_id">
 <select id="type"><option value="">全部类型</option><option value="llm">llm</option><option value="tool">tool</option><option value="chain">chain</option><option value="retriever">retriever</option></select>
-<select id="limit"><option value="20">最近 20</option><option value="50">最近 50</option><option value="100">最近 100</option></select>
+<select id="limit"><option value="5" selected>最近 5 个请求</option><option value="10">最近 10 个请求</option><option value="20">最近 20 个请求</option><option value="50">最近 50 个请求</option></select>
 <button onclick="load()">刷新</button><button class="ghost" onclick="clearFilters()">清空</button>
 <span class="dim" id="stats"></span></header>
 <main id="rows"></main>
 <script>
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const shortId=(s,n=8)=>s?String(s).slice(0,n):'';
 function clearFilters(){sid.value='';rid.value='';tid.value='';type.value='';load();}
 function focusTrace(id){tid.value=id;rid.value='';load();}
 function filterTree(n,t){
@@ -720,10 +792,10 @@ function render(n,depth){
  <span class="time" title="本地开始时间（毫秒级）">${esc(n.start_local||n.start_time||'')}</span>
  <span class="dim">${esc(n.status)}</span></div>
  <div class="ids">
- <span title="${esc(trace)}">trace=<a onclick="focusTrace('${esc(trace)}')">${esc(shortId(trace))}</a></span>
- <span title="${esc(n.run_id||'')}">run=<a onclick="focusTrace('${esc(n.run_id||'')}')">${esc(shortId(n.run_id))}</a></span>
- ${n.parent_run_id?`<span title="${esc(n.parent_run_id)}">parent=${esc(shortId(n.parent_run_id))}</span>`:''}
- <span title="同一请求内所有 Run 共享 session_id / request_id">session=${esc(shortId(n.session_id,12))} req=${esc(shortId(n.request_id,12))}</span>
+ <span>trace=<a onclick="focusTrace('${esc(trace)}')">${esc(trace||'-')}</a></span>
+ <span>run=<a onclick="focusTrace('${esc(n.run_id||'')}')">${esc(n.run_id||'-')}</a></span>
+ ${n.parent_run_id?`<span>parent=${esc(n.parent_run_id)}</span>`:''}
+ <span title="同一请求内所有 Run 共享 session_id / request_id">session=${esc(n.session_id||'-')} req=${esc(n.request_id||'-')}</span>
  </div>`;
  if(n.error){const e=document.createElement('div');e.style.color='var(--err)';e.textContent=n.error;d.appendChild(e);}
  const det=document.createElement('details');det.innerHTML='<summary>inputs / outputs / 元数据</summary>';
@@ -783,7 +855,7 @@ def serve_local_ui(cfg: LangSmithConfig | None = None, *, host: str = "127.0.0.1
                         data = store.trace_by_run(run_id)
                     else:
                         data = store.root_trees(
-                            limit=int((qs.get("limit") or ["20"])[0]),
+                            limit=int((qs.get("limit") or ["5"])[0]),
                             session_id=(qs.get("session_id") or [""])[0],
                             request_id=(qs.get("request_id") or [""])[0],
                         )
@@ -860,9 +932,9 @@ def format_tree(node: dict[str, Any], *, depth: int = 0,
         head += " " + " ".join(extras)
     ids = []
     if node.get("trace_id") or node.get("run_id"):
-        ids.append(f"trace={str(node.get('trace_id') or node.get('run_id'))[:8]}")
+        ids.append(f"trace={node.get('trace_id') or node.get('run_id')}")
         if node.get("run_id"):
-            ids.append(f"run={str(node['run_id'])[:8]}")
+            ids.append(f"run={node['run_id']}")
     if node.get("session_id"):
         ids.append(f"session={node['session_id']} request={node.get('request_id', '')}")
     if ids:
