@@ -9,6 +9,7 @@ LLM 响应（含 tool_calls / usage）以及工具执行前后的入参与结果
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import contextvars
 import json
@@ -24,7 +25,9 @@ from .observability import get_event_logger, get_reporter, get_session_context, 
 
 logger = logging.getLogger(__name__)
 IO_FILE_NAME = "agent_io.jsonl"
+DB_FILE_NAME = "agent_db.jsonl"
 _LOCK = threading.RLock()
+_FILE_HANDLES: dict[str, Any] = {}
 _SEQ = 0
 _CURRENT_STEP: contextvars.ContextVar[int] = contextvars.ContextVar("kat_agentic_step", default=0)
 _CURRENT_PHASE: contextvars.ContextVar[str] = contextvars.ContextVar("kat_agentic_llm_phase", default="main")
@@ -54,7 +57,10 @@ def current_llm_phase() -> str:
     return str(_CURRENT_PHASE.get() or "main")
 
 
-def resolve_io_path(session_id: str = "", cfg: AgenticConfig | None = None) -> Path:
+def resolve_io_path(
+    session_id: str = "", cfg: AgenticConfig | None = None,
+    *, file_name: str = IO_FILE_NAME,
+) -> Path:
     """解析当前 session 的 agent_io.jsonl 路径（遵循 log_per_session 配置）。
 
     优先使用当前运行 reporter 绑定的 EventLogger，保证 I/O 记录与事件日志同目录；
@@ -71,7 +77,7 @@ def resolve_io_path(session_id: str = "", cfg: AgenticConfig | None = None) -> P
         base = el.base_log_dir
         per_session = bool(el.per_session)
     folder = base / safe_session_dir(sid) if (per_session and sid) else base
-    return folder / IO_FILE_NAME
+    return folder / file_name
 
 
 def record_io(
@@ -79,11 +85,12 @@ def record_io(
     *,
     session_id: str = "",
     cfg: AgenticConfig | None = None,
+    file_name: str = IO_FILE_NAME,
     **payload: Any,
 ) -> dict[str, Any]:
     """追加一条完整的 I/O JSON 记录，返回落盘记录（含 seq / io_file）。"""
     global _SEQ
-    path = resolve_io_path(session_id, cfg)
+    path = resolve_io_path(session_id, cfg, file_name=file_name)
     rep = get_reporter()
     ctx_sid, ctx_req = get_session_context()
     sid = str(session_id or (rep.session_id if rep else "") or ctx_sid or get_event_logger().session_id or "")
@@ -104,12 +111,29 @@ def record_io(
         _SEQ += 1
         rec["seq"] = _SEQ
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+            key = str(path)
+            fh = _FILE_HANDLES.get(key)
+            if fh is None or fh.closed:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fh = path.open("a", encoding="utf-8")
+                _FILE_HANDLES[key] = fh
+            fh.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+            fh.flush()
         except Exception as exc:  # noqa: BLE001 - 日志失败不应中断主链路
-            logger.warning("write agent_io.jsonl failed: %s", exc)
+            logger.warning("write %s failed: %s", path.name, exc)
     return rec
+
+
+def close_io_handles() -> None:
+    """关闭缓存的 I/O 日志文件句柄（退出时自动调用）。"""
+    with _LOCK:
+        for fh in _FILE_HANDLES.values():
+            with contextlib.suppress(Exception):
+                fh.close()
+        _FILE_HANDLES.clear()
+
+
+atexit.register(close_io_handles)
 
 
 def _read_file(
@@ -152,18 +176,19 @@ def load_io_records(
     run_id: str | None = None,
     all_sessions: bool = False,
     cfg: AgenticConfig | None = None,
+    file_name: str = IO_FILE_NAME,
 ) -> list[dict[str, Any]]:
     """读取本地完整 I/O 记录（默认当前会话，all_sessions 跨会话按时间顺序汇总）。"""
     if not all_sessions:
         return _read_file(
-            resolve_io_path(session_id or "", cfg), limit,
+            resolve_io_path(session_id or "", cfg, file_name=file_name), limit,
             kind=kind, request_id=request_id, run_id=run_id, session_id=session_id,
         )
     el = get_event_logger()
     base = Path(cfg.log_dir if cfg else el.base_log_dir)
-    files: list[Path] = [base / IO_FILE_NAME]
+    files: list[Path] = [base / file_name]
     if base.exists():
-        files.extend(sorted(base.glob(f"*/{IO_FILE_NAME}")))
+        files.extend(sorted(base.glob(f"*/{file_name}")))
     records: list[dict[str, Any]] = []
     for f in files:
         records.extend(_read_file(f, limit * 2, kind=kind, request_id=request_id,

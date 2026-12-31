@@ -16,6 +16,7 @@ LLM 容错与上下文窗口：
   AGENTIC.context_* 控制 tool 输出预览、历史截断与历史摘要；
   AGENTIC.tool_parallel / tool_timeout 控制并发工具调用与超时；
   AGENTIC.log_* 控制运行日志（文本 + JSONL 事件流，log_per_session 分会话文件夹），
+  AGENTIC.db_query_log_* 控制 SQLite 查询日志（agent_db.jsonl，查询前参数 + 查询后结果），
   spinner 控制终端动画；
   AGENTIC.permissions 控制工具执行前权限模式与 allow/ask/deny 规则组
   （KAT_AGENTIC_PERMISSION_MODE 等环境变量可覆盖）；
@@ -221,6 +222,10 @@ class AgenticConfig:
     log_json: bool = False
     log_console: bool = False
     log_preview_chars: int = 500
+    db_query_log_enabled: bool = True
+    db_query_log_max_rows: int = 50
+    db_query_log_max_chars: int = 2000
+    db_query_log_include_ddl: bool = False
     spinner: bool = True
 
     # 备用模型顶层别名（与 AGENTIC.LLM.fallback_model 同步）
@@ -372,6 +377,18 @@ class AgenticConfig:
             log_json=_env_bool("KAT_AGENTIC_LOG_JSON", section.get("log_json", False)),
             log_console=_env_bool("KAT_AGENTIC_LOG_CONSOLE", section.get("log_console", False)),
             log_preview_chars=_env_int("KAT_AGENTIC_LOG_PREVIEW_CHARS", section.get("log_preview_chars", 500)),
+            db_query_log_enabled=_env_bool(
+                "KAT_AGENTIC_DB_QUERY_LOG_ENABLED", section.get("db_query_log_enabled", True)
+            ),
+            db_query_log_max_rows=_env_int(
+                "KAT_AGENTIC_DB_QUERY_LOG_MAX_ROWS", section.get("db_query_log_max_rows", 50)
+            ),
+            db_query_log_max_chars=_env_int(
+                "KAT_AGENTIC_DB_QUERY_LOG_MAX_CHARS", section.get("db_query_log_max_chars", 2000)
+            ),
+            db_query_log_include_ddl=_env_bool(
+                "KAT_AGENTIC_DB_QUERY_LOG_INCLUDE_DDL", section.get("db_query_log_include_ddl", False)
+            ),
             spinner=_env_bool("KAT_AGENTIC_SPINNER", section.get("spinner", True)),
             fallback_model=fallback_model,
             llm=llm,

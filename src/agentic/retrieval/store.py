@@ -23,6 +23,7 @@ from typing import Any, Iterable
 import numpy as np
 import sqlite_vec
 
+from ..db_log import wrap_sqlite_connection
 from ..thread_safe import LockedMethodsMixin
 from .chunker import Chunk, chunk_text
 from .embedder import DEFAULT_DIM, LocalEmbedder
@@ -134,6 +135,8 @@ class HybridStore(LockedMethodsMixin):
             sqlite_vec.load(self.conn)
         self.conn.enable_load_extension(False)
         self._init_schema()
+        if self._owns_conn:
+            self.conn = wrap_sqlite_connection(self.conn, db="retrieval", db_path=str(self.db_path))
 
     @property
     def embedder(self) -> LocalEmbedder:

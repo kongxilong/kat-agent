@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .config import AgenticConfig
+from .db_log import configure_db_query_log
 from .harness import AgentRuntime, Skill, ToolRegistry, load_skills, render_transcript
 from .knowledge import (
     CRAGReflector,
@@ -77,6 +78,12 @@ class AgenticPipeline:
         self.cfg = cfg or AgenticConfig.load()
         if self.cfg.log_enabled:
             configure_logging(self.cfg)
+        configure_db_query_log(
+            enabled=self.cfg.db_query_log_enabled,
+            max_rows=self.cfg.db_query_log_max_rows,
+            max_chars=self.cfg.db_query_log_max_chars,
+            include_ddl=self.cfg.db_query_log_include_ddl,
+        )
         self.store = store or LocalStore(self.cfg.db_path, dim=self.cfg.embed_dim)
         self.llm = llm or create_chat_model(self.cfg.llm)
         self.skills = skills if skills is not None else load_skills(self.cfg.skills_dir)

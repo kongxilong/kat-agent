@@ -38,6 +38,8 @@ from urllib.parse import parse_qs, urlparse
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import BaseMessage
 
+from .db_log import wrap_sqlite_connection
+
 logger = logging.getLogger(__name__)
 
 TraceMode = Literal["local", "self_hosted", "off"]
@@ -184,7 +186,7 @@ class LocalTraceStore:
     def _connect(self) -> sqlite3.Connection:
         con = sqlite3.connect(str(self.db_path), timeout=10.0)
         con.row_factory = sqlite3.Row
-        return con
+        return wrap_sqlite_connection(con, db="traces", db_path=str(self.db_path))
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:

@@ -10,3 +10,4 @@
 | [0.1.0.4](0.1.0.4/UPDATE.md) | 2026-12-30 | 修复测试污染真实 `data/logs` 与目录 mtime 虚高问题；会话排序改为真实交互优先 + 事件时间倒序；新增全局测试路径隔离 |
 | [0.1.0.5](0.1.0.5/UPDATE.md) | 2026-12-30 | 修复 `/traces --serve` 后 Ctrl+C 无法退出；Trace UI 自管 SIGINT 优雅停机，收敛 `InterruptController` 接管范围至 Agent 执行期间 |
 | [0.1.0.6](0.1.0.6/UPDATE.md) | 2026-12-30 | 本地 Traces 增加 `trace_id`/`run_id`、毫秒级本地开始时间、调用序号、模型名与 span 层级；支持按任意 run 反查整条 Trace |
+| [0.1.0.7](0.1.0.7/UPDATE.md) | 2026-12-31 | 新增 SQLite 查询日志 `agent_db.jsonl`（`db_query_before` 参数 + `db_query_result` 返回结果），`/logs --db-log` 查看 |

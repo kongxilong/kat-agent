@@ -25,7 +25,8 @@ from .config import AgenticConfig
 from .harness import Spinner, load_skills
 from .knowledge import KnowledgeIngestor
 from .memory import MemoryManager
-from .io_log import load_io_records
+from .db_log import configure_db_query_log
+from .io_log import DB_FILE_NAME, IO_FILE_NAME, load_io_records
 from .models import active_model_name, build_llm_config, find_model_option, load_model_options
 from .observability import (
     EventReporter,
@@ -213,6 +214,8 @@ def _build_parser() -> argparse.ArgumentParser:
     s.add_argument("--all", action="store_true", help="跨所有会话文件夹汇总日志")
     s.add_argument("--io", action="store_true", help="查看完整 LLM / 工具入参与响应（agent_io.jsonl，不截断）")
     s.add_argument("--kind", default=None, help="配合 --io 按类型过滤（agent_input/llm_input/llm_output/tool_before/tool_after/...）")
+    s.add_argument("--db-log", action="store_true", help="查看 SQLite 查询日志（agent_db.jsonl，含查询前参数与查询后返回结果）")
+    s.add_argument("--sql", default=None, help="配合 --db-log 按 SQL / 参数关键词过滤")
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("traces", help="查看本地 LangSmith 兼容 Run 追踪（--serve 启动本地 Web UI）")
@@ -234,6 +237,12 @@ def _cfg(args: argparse.Namespace) -> AgenticConfig:
     # 交互终端内的 /cmd 复用启动时已装配的配置，避免重复装配与副作用
     bound = getattr(args, "_cfg_obj", None)
     if bound is not None:
+        configure_db_query_log(
+            enabled=bound.db_query_log_enabled,
+            max_rows=bound.db_query_log_max_rows,
+            max_chars=bound.db_query_log_max_chars,
+            include_ddl=bound.db_query_log_include_ddl,
+        )
         return copy.copy(bound)
     cfg = AgenticConfig.load()
     if getattr(args, "db", None):
@@ -266,6 +275,12 @@ def _cfg(args: argparse.Namespace) -> AgenticConfig:
         log_level=cfg.log_level,
         json_format=cfg.log_json,
         console=cfg.log_console,
+    )
+    configure_db_query_log(
+        enabled=cfg.db_query_log_enabled,
+        max_rows=cfg.db_query_log_max_rows,
+        max_chars=cfg.db_query_log_max_chars,
+        include_ddl=cfg.db_query_log_include_ddl,
     )
     return cfg
 
@@ -650,7 +665,8 @@ def cmd_stat(args: argparse.Namespace) -> None:
 
 def cmd_logs(args: argparse.Namespace) -> None:
     cfg = _cfg(args)
-    if getattr(args, "io", False):
+    db_log = getattr(args, "db_log", False)
+    if getattr(args, "io", False) or db_log:
         records = load_io_records(
             limit=args.limit,
             kind=getattr(args, "kind", None) or args.name,
@@ -658,19 +674,31 @@ def cmd_logs(args: argparse.Namespace) -> None:
             request_id=args.request_id,
             all_sessions=getattr(args, "all", False),
             cfg=cfg,
+            file_name=DB_FILE_NAME if db_log else IO_FILE_NAME,
         )
+        if db_log and getattr(args, "sql", None):
+            needle = str(args.sql).lower()
+            records = [
+                r for r in records
+                if needle in str(r.get("sql", "")).lower()
+                or needle in str(r.get("params", "")).lower()
+            ]
         if args.json:
             print(json.dumps(records, ensure_ascii=False, indent=2, default=str))
             return
+        meta_keys = ("session_id", "request_id", "run_id", "step", "query_id", "db") if db_log else (
+            "session_id", "request_id", "run_id", "step"
+        )
         for r in records:
             meta = " ".join(
-                f"{k}={r.get(k)}" for k in ("session_id", "request_id", "run_id", "step")
+                f"{k}={r.get(k)}" for k in meta_keys
                 if r.get(k) not in ("", None)
             )
             body = json.dumps(
                 {k: v for k, v in r.items() if k not in (
                     "ts", "time", "kind", "session_id", "conversation_id",
                     "request_id", "run_id", "step", "phase", "io_file", "seq",
+                    *(("query_id", "db") if db_log else ()),
                 )},
                 ensure_ascii=False, default=str,
             )
@@ -761,7 +789,7 @@ _INTERACTIVE_HELP = """\
          /stat [--all]      查看当前 session 的模型与 token 消耗统计
   查询   /chat <问题>       等价于直接输入问题
          /search <问题>     直接检索知识库 [--mode --top-k --dept --no-rerank --json]
-         /logs [选项]       查看运行日志 [--limit --name --session-id --all --json]
+         /logs [选项]       查看运行日志 [--limit --name --session-id --all --io --db-log --sql --json]
          /traces [选项]     本地 LangSmith Run 追踪 [--run-id --serve --port --json --limit]
   运维   /skills            列出可用 skills
          /tables            列出所有数据表

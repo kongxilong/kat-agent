@@ -126,3 +126,26 @@ token 优先取 API 返回的精确 `usage_metadata` / `token_usage`，缺失时
 ```
 
 交互终端内同样可用 `/logs --io`、`/logs --io --kind llm_output --json`。Python API：`from src.agentic import load_io_records, record_io`。
+
+## SQLite 查询日志（`agent_db.jsonl`）
+
+所有本地 SQLite 连接（`LocalStore` 主业务库、`HybridStore` 独立检索库、`LocalTraceStore` 追踪库）都经轻量连接代理记录查询，不改动业务 SQL 与 `sqlite3.Row` 行为。每次 `execute / executemany / executescript` 产生两条记录，通过 `query_id` 配对，落在同一会话目录的 `agent_db.jsonl`（关闭分会话目录时为 `<log_dir>/agent_db.jsonl`）：
+
+| `kind` | 内容 |
+| --- | --- |
+| `db_query_before` | 查询前：`sql`、绑定 `params`、`op`、`db` / `db_path`、`query_id` |
+| `db_query_result` | 查询后：`rows`（返回行，sqlite3.Row 转 dict）、`row_count`、`duration_ms`、`lastrowid`、`truncated`、`error` |
+
+默认跳过 `PRAGMA / CREATE / ALTER / DROP / BEGIN / COMMIT` 等连接管理与 DDL 语句，避免启动噪音；向量 blob 只记录 `<bytes len=N>`，超长文本与超大结果集按配置截断，日志写盘失败不影响主链路。查看方式：
+
+```bash
+.venv/bin/python -m src.agentic.cli logs --db-log --limit 20
+.venv/bin/python -m src.agentic.cli logs --db-log --sql "SELECT COUNT(*) FROM turns" --json
+```
+
+交互终端下 `/logs --db-log` 默认只看当前会话；加 `--all` 跨会话汇总、`--limit` 控制条数、`--sql` 按 SQL 或参数关键词过滤。配置（`conf.yaml` 的 `AGENTIC` 节或环境变量）：
+
+- `db_query_log_enabled` / `KAT_AGENTIC_DB_QUERY_LOG_ENABLED`：总开关，默认 `true`；
+- `db_query_log_max_rows` / `KAT_AGENTIC_DB_QUERY_LOG_MAX_ROWS`：单次最多记录的返回行数（默认 50）；
+- `db_query_log_max_chars` / `KAT_AGENTIC_DB_QUERY_LOG_MAX_CHARS`：单字段最大字符数（默认 2000）；
+- `db_query_log_include_ddl` / `KAT_AGENTIC_DB_QUERY_LOG_INCLUDE_DDL`：是否记录 PRAGMA/DDL（默认 `false`）。

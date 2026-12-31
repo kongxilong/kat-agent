@@ -16,6 +16,7 @@ from typing import Any, Iterable
 import numpy as np
 import sqlite_vec
 
+from ..db_log import wrap_sqlite_connection
 from ..retrieval.store import HybridStore
 from ..thread_safe import LockedMethodsMixin, shared_lock
 from .schema import ddl
@@ -46,6 +47,7 @@ class LocalStore(LockedMethodsMixin):
         self.conn.enable_load_extension(True)
         sqlite_vec.load(self.conn)
         self.conn.enable_load_extension(False)
+        self.conn = wrap_sqlite_connection(self.conn, db="agentic", db_path=str(self.db_path))
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(ddl(dim))
         self.conn.commit()

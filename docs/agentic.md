@@ -43,7 +43,7 @@ cp conf.yaml.example conf.yaml             # 可选，按需填 LLM 与权限配
 | --- | --- | --- |
 | 会话 | `/sessions [--source all\|current\|memory\|log]`、`/session [id]`、`/switch <id>`、`/new`、`/config` | 综合列出/切换会话、开启新会话、查看当前配置 |
 | 模型与统计 | `/model [名称]`、`/stat [--all --recent N --json]` | 查看/切换模型；查看当前 session 模型与 token 消耗合计 |
-| 查询 | `/chat <问题>`、`/search`、`/logs` | 等价于直接提问、直接检索、查看运行日志（`/logs --io` 看完整 LLM/工具入参与响应） |
+| 查询 | `/chat <问题>`、`/search`、`/logs` | 等价于直接提问、直接检索、查看运行日志（`/logs --io` 完整 LLM/工具入参与响应；`/logs --db-log` SQLite 查询前参数与返回结果） |
 | 可观测 | `/traces` | 本地 Run 树；`/traces --serve` 打开本地 Web UI（127.0.0.1:1985） |
 | 权限 | `/permissions [mode\|allow\|ask\|deny\|test\|reset]` | 查看/切换权限模式与工具组 |
 | 运维 | `/help`、`/skills`、`/tables`、`/stats`、`/ingest`、`/maintain`、`/demo` | 帮助、技能与表结构、入库、记忆整理、演示 |
