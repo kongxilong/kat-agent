@@ -4,7 +4,7 @@
 
 流程：
   意图路由(规则/缓存/小模型) -> 闲聊/转人工直接返回
-                            -> QA：多轮改写 -> 读取分层记忆 -> 通用 ReAct Harness
+                            -> QA：读取分层记忆 -> 通用 ReAct Harness（多轮改写仅用于缓存键）
                                (动态 Top-K skills/tools/memory，CRAG 工具按需自反思)
                             -> 写回会话轮次、长期记忆、语义缓存。
 
@@ -268,7 +268,7 @@ class AgenticPipeline:
                 ctx = self.memory.build_context(
                     conversation_id,
                     user_id=user_id,
-                    current_query=decision.rewritten_query or query,
+                    current_query=query,
                     include_memories=False,
                 )
                 rep.emit(
@@ -302,8 +302,10 @@ class AgenticPipeline:
                         )
                     return mems
 
+                # Harness 接收用户原始 query（附带完整历史消息），
+                # 由模型在 ReAct 循环中自行消解指代；改写结果仅用于缓存查询/审计。
                 run = self.runtime.run(
-                    decision.rewritten_query,
+                    query,
                     history=ctx["history"],
                     memory_recall=_recall_memory,
                     reporter=rep,

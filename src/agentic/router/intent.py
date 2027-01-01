@@ -5,7 +5,7 @@
 分流结果：
 - chitchat：闲聊，直接轻量回复，不进复杂 Agent；
 - handoff：转人工，附上下文摘要，不进复杂 Agent；
-- qa：复杂问答，命中缓存直接返回，否则经改写后交给 Agent Harness。
+- qa：复杂问答，命中缓存直接返回，否则把原始 query 连同历史交给 Agent Harness。
 """
 
 from __future__ import annotations
