@@ -48,11 +48,11 @@
 
 ### 2. Agent Harness 与 Runtime（`harness/`）
 
-- 基于 **LangGraph `StateGraph`** 实现 ReAct 闭环：`START → call_model → (should_continue) → call_tools → (after_tools) → call_model / wrap_up → END`，默认最多 `max_steps=8` 轮；`HarnessState` 用 `add_messages` reducer 累积消息。
+- 基于 **LangGraph `StateGraph`** 实现 ReAct 闭环：节点用 `Command(goto=..., update=...)` 声明式路由（无 conditional edges）：`START → call_model → call_tools → call_model / wrap_up → END`，默认最多 `max_steps=8` 轮；`HarnessState` 用 `add_messages` reducer 累积消息；默认内置 `InMemorySaver` 检查点，支持 `interrupt()` 审批与时光旅行（`history/resume/time_travel`）。
 - LLM 主备 fallback + 重试次数；调用前/每轮调用后 token 窗口检测、tool 输出预览、历史截断与早期轮次摘要。
 - `ToolRegistry` 经 `StructuredTool` 适配为 `ParallelToolNode`（并发执行、按 LLM 输出顺序组装 ToolMessage），保留参数校验、超时与指数退避重试、`tool_audit`；本地 Tool 与 MCP Tool 统一契约。
 - 执行前权限校验（`permissions.py`）：模式 + allow/ask/deny 规则 + CLI 审批闭环，不重跑。
-- 渐进式上下文披露：System Prompt 常驻技能目录（name + description），技能正文与长期记忆分别由 `load_skill` / `recall_memory` 工具按需加载并以 `<system-reminder>` user 消息注入当前轮；每轮 LLM 调用后检测 Ctrl+C 终止信号；支持 `checkpointer` + `thread_id` 状态持久化与 `build_graph()` 原生调用。
+- 渐进式上下文披露：System Prompt 常驻技能目录（name + description），技能正文与长期记忆分别由 `load_skill` / `recall_memory` 工具按需加载并以 `<system-reminder>` user 消息注入当前轮；每轮 LLM 调用后检测 Ctrl+C 终止信号；工具执行前权限校验使用 LangGraph `interrupt()`（多个待审批工具合并为一次统一授权），`Command(resume=...)` 从检查点恢复；支持 `checkpointer` + `thread_id` 状态持久化、`build_graph()` 原生调用与时光旅行。
 
 ### 3. 记忆系统与上下文管理（`memory/`）
 

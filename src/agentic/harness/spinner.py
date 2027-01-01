@@ -31,6 +31,7 @@ DEFAULT_EVENT_MESSAGES: dict[str, str] = {
     "tool_call_start": "执行工具中…",
     "permission_request": "等待工具权限审批…",
     "permission_approval": "审批完成，继续执行…",
+    "approval_resume": "审批完成，从检查点恢复执行…",
     "context_compress": "上下文窗口压缩中…",
     "retrieval": "检索知识库中…",
     "crag_reflect": "检索结果自反思中…",

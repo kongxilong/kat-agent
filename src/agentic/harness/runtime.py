@@ -2,15 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """通用 Agent Harness / Runtime：基于 LangGraph 的 ReAct 调度闭环。
 
-用 LangGraph StateGraph 表达标准 ReAct 循环：
+用 LangGraph StateGraph 表达标准 ReAct 循环，节点通过 ``Command(goto=..., update=...)``
+声明式路由（不再使用写死的 conditional edges）：
 
-    START -> call_model -> should_continue
-                             |-- 有 tool_calls 且未中断 --> call_tools -> after_tools
-                             |                                  |-- 未达预算 --> call_model
-                             |                                  +-- 达预算 --> wrap_up -> END
-                             +-- 无 tool_calls / 中断 --> END
+    START -> call_model --Command--> call_tools --Command--> call_model
+                          |                    +--(达步数预算)--> wrap_up --Command--> END
+                          +--(无 tool_calls / 中断)--> END
 
 本轮增强：
+- 权限审批改用 LangGraph ``interrupt()``：工具执行前先在节点内完成纯判定，所有需审批的
+  工具合并为一次中断并统一授权；恢复通过 ``Command(resume=...)`` 从检查点现场继续；
+- 支持时光旅行：``history()`` 查看检查点、``resume()`` 恢复中断、``time_travel()`` 从历史
+  检查点重放或分叉；
 - LLM 主备模型 fallback + 重试次数（限流/失败自动循环尝试 backup）；
 - 调用前/每轮调用后 token 窗口检测：tool 输出预览截断、历史轮次截断、早期 N 轮摘要；
 - 工具调用超时 + 指数退避重试；多工具并发执行并按 LLM 输出顺序组装 ToolMessage；
@@ -27,9 +30,10 @@ import logging
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Callable, Iterable, Literal, TypedDict
+from typing import Annotated, Any, Callable, Iterable, TypedDict
 
 from langchain_core.messages import (
     AIMessage,
@@ -40,10 +44,12 @@ from langchain_core.messages import (
 )
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import REMOVE_ALL_MESSAGES, RemoveMessage, add_messages
 from langgraph.prebuilt import ToolNode
 from langgraph.prebuilt.tool_node import get_config_list
+from langgraph.types import Command, interrupt
 
 from ..config import AgenticConfig, LLMConfig
 from ..llm import (
@@ -67,7 +73,13 @@ from ..observability import (
     set_reporter,
 )
 from ..io_log import io_context, record_io
-from ..permissions import ApprovalHandler, PermissionConfig, PermissionManager
+from ..permissions import (
+    ApprovalHandler,
+    ApprovalResult,
+    PermissionConfig,
+    PermissionManager,
+    parse_approval,
+)
 from ..tracing import LangSmithTraceCallback, build_callbacks
 from .context import ContextManager, ContextResult, count_messages_tokens
 from .disclosure import (
@@ -124,6 +136,15 @@ class RunResult:
     context_stats: dict[str, Any] = field(default_factory=dict)
     run_id: str = ""
     first_token_ms: float = 0.0
+    # 等待审批（LangGraph interrupt 暂停）时返回的待审批工具请求；正常完成为空
+    pending_approval: list[dict[str, Any]] = field(default_factory=list)
+    # 本次运行的 checkpointer thread_id 与最新 checkpoint_id（供 resume / 时光旅行）
+    thread_id: str = ""
+    checkpoint_id: str = ""
+
+    @property
+    def awaiting_approval(self) -> bool:
+        return bool(self.pending_approval)
 
 
 class ParallelToolNode(ToolNode):
@@ -328,7 +349,12 @@ class AgentRuntime:
         else:
             self.fallback_model = None
         self.skills = skills if skills is not None else []
-        self.checkpointer = checkpointer
+        # 默认使用内存 checkpointer：interrupt 审批恢复与时光旅行都依赖检查点持久化
+        self.checkpointer = checkpointer if checkpointer is not None else InMemorySaver()
+        self._sessions: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+        self._sessions_lock = threading.RLock()
+        self._approval_notified: set[str] = set()
+        self._reader_app: Any = None
         self.context = context_manager or ContextManager(self.cfg, summarizer=self.llm)
         self._owns_interrupt = interrupt is None
         self.interrupt = interrupt or InterruptController(install_signal=True)
@@ -685,13 +711,13 @@ class AgentRuntime:
     ) -> list[StructuredTool]:
         """把 ToolRegistry 的 ToolSpec 适配为 LangChain StructuredTool。
 
-        执行前先经 PermissionManager.check 校验/审批；通过后走 ToolRegistry.call，
-        完整保留参数校验、超时、指数退避重试与 tool_audit；ToolNode 只负责并发调度
-        与 ToolMessage 封装。拒绝时返回可读的 permission_denied 结果，让 LLM 在
-        当前闭环内继续推理，而不是中断或从头重跑。
+        权限校验统一前移到 ``call_tools`` 节点：节点在工具执行前做纯判定，需审批的调用
+        合并为一次 ``interrupt()`` 中断，恢复后只执行获批的工具；被拒绝/未获批的调用由
+        节点直接构造 ``permission_denied`` ToolMessage，不会进入 ToolNode。ToolNode 只负责
+        并发调度、超时重试与 ToolMessage 封装。
 
-        ``load_skill`` / ``recall_memory`` 属于只读的内部披露工具，直接由 Harness
-        执行并绕过权限审批，结果通过 system-reminder 注入。
+        ``load_skill`` / ``recall_memory`` 属于只读的内部披露工具，由 Harness 直接执行
+        并绕过权限审批，结果通过 system-reminder 注入。
         """
         tools: list[StructuredTool] = []
         disc = disclosure if disclosure is not None else self._new_disclosure_state()
@@ -706,13 +732,6 @@ class AgentRuntime:
 
             def _make_adapter(tool_name: str):
                 def _call(**kwargs: Any) -> str:
-                    allowed, reason = self.permissions.check(tool_name, kwargs)
-                    if not allowed:
-                        return make_tool_result({
-                            "error": "permission_denied",
-                            "tool": tool_name,
-                            "reason": reason,
-                        })
                     return make_tool_result(self.registry.call(tool_name, kwargs))
 
                 return _call
@@ -863,11 +882,15 @@ class AgentRuntime:
             else None
         )
 
-        def call_model(state: HarnessState) -> dict[str, Any]:
+        def _emit(event: str, **data: Any) -> None:
+            if rep is not None:
+                rep.emit(event, **data)
+
+        def call_model(state: HarnessState) -> Command:
             with io_context(state["step"] + 1, "main"):
                 return _call_model(state, state["step"] + 1)
 
-        def _call_model(state: HarnessState, step: int) -> dict[str, Any]:
+        def _call_model(state: HarnessState, step: int) -> Command:
             t0 = time.perf_counter()
             stats = dict(state.get("context_stats") or {})
             # 1) 调用前 token 窗口检测与压缩
@@ -1002,29 +1025,59 @@ class AgentRuntime:
                 msg_updates.append(ai_msg)
                 stats["tokens"] = count_messages_tokens(after_msgs)
 
-            return {
+            # 3) Command 声明式路由（替代 conditional edges）：有 tool_calls 进入 call_tools，
+            #    无 tool_calls 或检测到终止信号则直接结束当前闭环
+            update = {
                 "messages": msg_updates,
                 "step": step,
                 "traces": state["traces"] + [trace],
                 "interrupted": interrupted,
                 "context_stats": stats,
             }
+            if interrupted:
+                _emit("interrupt_detected", message="检测到终止信号，停止调度", step=step)
+                return Command(goto=END, update=update)
+            if calls and tool_node is not None:
+                return Command(goto="call_tools", update=update)
+            return Command(goto=END, update=update)
 
-        def should_continue(state: HarnessState) -> Literal["call_tools", "__end__"]:
-            if state.get("interrupted"):
-                if rep:
-                    rep.emit("interrupt_detected", message="检测到终止信号，停止调度", step=state["step"])
-                return END
-            last = state["messages"][-1]
-            if isinstance(last, AIMessage) and last.tool_calls:
-                return "call_tools"
-            return END
-
-        def call_tools(state: HarnessState) -> dict[str, Any]:
+        def call_tools(state: HarnessState) -> Command:
             with io_context(state["step"], "tools"):
                 return _call_tools(state)
 
-        def _call_tools(state: HarnessState) -> dict[str, Any]:
+        def _parse_resume_approvals(
+            raw: Any, requests: list[dict[str, Any]]
+        ) -> dict[str, ApprovalResult]:
+            """把 interrupt() 的 resume 值归一化为 {tool_call_id: ApprovalResult}。"""
+            out: dict[str, ApprovalResult] = {}
+            if not requests:
+                return out
+            mapping = raw
+            if isinstance(mapping, dict) and isinstance(mapping.get("decisions"), dict):
+                mapping = mapping["decisions"]
+            if not isinstance(mapping, dict):
+                # 标量/ApprovalResult：所有待审批工具共用同一决定
+                choice, note = parse_approval(raw)
+                for r in requests:
+                    out[str(r.get("tool_call_id") or r.get("name"))] = ApprovalResult(choice, note)
+                return out
+            for r in requests:
+                rid = str(r.get("tool_call_id") or r.get("name") or "")
+                val = mapping.get(rid)
+                if val is None:
+                    val = mapping.get(str(r.get("name") or ""))
+                if val is None:
+                    out[rid] = ApprovalResult("deny", "未收到审批结果")
+                    continue
+                if isinstance(val, dict):
+                    choice, note = parse_approval(val.get("decision", val.get("choice")))
+                    out[rid] = ApprovalResult(choice, str(val.get("reason") or note or ""))
+                else:
+                    choice, note = parse_approval(val)
+                    out[rid] = ApprovalResult(choice, note)
+            return out
+
+        def _call_tools(state: HarnessState) -> Command:
             assert tool_node is not None
             step = state["step"]
             last_msg = state["messages"][-1]
@@ -1032,6 +1085,107 @@ class AgentRuntime:
                 {"id": c.get("id", ""), "name": c["name"], "arguments": c.get("args", {})}
                 for c in ((last_msg.tool_calls or []) if isinstance(last_msg, AIMessage) else [])
             ]
+            # 1) 执行前权限校验（纯判定）：allow / deny / ask；ask 的工具统一合并为一次 interrupt
+            decisions: dict[str, tuple[bool, str]] = {}
+            approval_requests: list[dict[str, Any]] = []
+            policy_denied: dict[str, str] = {}
+            for call in pending:
+                name = call["name"]
+                if name in HARNESS_TOOL_NAMES:
+                    decisions[call["id"]] = (True, "internal_tool")
+                    continue
+                if name not in self.registry._tools:
+                    # 未注册工具交给 ToolNode 产生可读错误
+                    decisions[call["id"]] = (True, "unregistered")
+                    continue
+                decision, reason = self.permissions.evaluate(name, call.get("arguments") or {})
+                if decision == "allow":
+                    decisions[call["id"]] = (True, reason or "allowed")
+                elif decision == "deny":
+                    decisions[call["id"]] = (False, reason)
+                    policy_denied[call["id"]] = reason
+                else:
+                    approval_requests.append({
+                        "tool_call_id": call["id"],
+                        "name": name,
+                        "arguments": call.get("arguments") or {},
+                        "reason": f"工具 {name} 需要审批（mode={self.permissions.mode}）",
+                    })
+            approval_ids = {r["tool_call_id"] for r in approval_requests}
+            if approval_requests:
+                payload = {
+                    "type": "tool_approval",
+                    "step": step,
+                    "mode": self.permissions.mode,
+                    "requests": approval_requests,
+                    "count": len(approval_requests),
+                }
+                notify_key = f"{step}|" + ",".join(r["tool_call_id"] for r in approval_requests)
+                if notify_key not in self._approval_notified:
+                    self._approval_notified.add(notify_key)
+                    _emit(
+                        "permission_request",
+                        message=f"请求审批 {len(approval_requests)} 个工具…",
+                        step=step,
+                        mode=self.permissions.mode,
+                        count=len(approval_requests),
+                        tools=[r["name"] for r in approval_requests],
+                        requests=approval_requests,
+                    )
+                # 统一中断：图状态保存到检查点，等待外部（或 run 的自动审批循环）Command(resume=...)
+                raw_resume = interrupt(payload)
+                parsed = _parse_resume_approvals(raw_resume, approval_requests)
+                for req in approval_requests:
+                    rid = req["tool_call_id"]
+                    result = parsed.get(rid, ApprovalResult("deny", "未收到审批结果"))
+                    if result.decision == "allow_always":
+                        self.permissions.remember_allow(req["name"])
+                    approved = result.decision != "deny"
+                    _emit(
+                        "permission_approval",
+                        message=f"工具 {req['name']} 审批结果: {result.decision}",
+                        step=step,
+                        tool=req["name"],
+                        tool_call_id=rid,
+                        mode=self.permissions.mode,
+                        decision=result.decision,
+                        approved=approved,
+                        reason=result.reason,
+                        arguments=req["arguments"],
+                    )
+                    if approved:
+                        decisions[rid] = (True, "user_approved")
+                    else:
+                        reason = f"用户拒绝执行工具 {req['name']}"
+                        if result.reason:
+                            reason += f"（{result.reason}）"
+                        decisions[rid] = (False, reason)
+            # 2) 权限事件（放行 / 策略拒绝；审批拒绝已由 permission_approval 记录）
+            for call in pending:
+                if call["name"] in HARNESS_TOOL_NAMES:
+                    continue
+                allowed, reason = decisions.get(call["id"], (False, "工具未通过权限校验"))
+                if call["id"] in policy_denied:
+                    _emit(
+                        "permission_denied",
+                        message=reason,
+                        step=step,
+                        tool=call["name"],
+                        mode=self.permissions.mode,
+                        decision="deny",
+                        arguments=call.get("arguments") or {},
+                    )
+                elif allowed and call["name"] in self.registry._tools:
+                    _emit(
+                        "permission_allowed",
+                        message=f"权限放行工具 {call['name']}",
+                        step=step,
+                        tool=call["name"],
+                        mode=self.permissions.mode,
+                        decision="allow",
+                        reason=reason,
+                        arguments=call.get("arguments") or {},
+                    )
             io_batch_in = record_io(
                 "tool_batch_before",
                 step=step,
@@ -1048,10 +1202,45 @@ class AgentRuntime:
                     io_seq=io_batch_in["seq"],
                 )
             t0 = time.perf_counter()
-            out = tool_node.invoke({"messages": state["messages"]})
-            tool_msgs: list[ToolMessage] = [
-                m for m in (out.get("messages") or []) if isinstance(m, ToolMessage)
+            # 3) 只执行获批的工具调用，拒绝/未获批的直接构造 permission_denied ToolMessage
+            allowed_calls = [
+                {"id": c["id"], "name": c["name"], "args": c.get("arguments") or {}}
+                for c in pending
+                if decisions.get(c["id"], (False, ""))[0]
             ]
+            msgs_by_id: dict[str, ToolMessage] = {}
+            if allowed_calls:
+                subset_ai = AIMessage(
+                    content=last_msg.content if isinstance(last_msg, AIMessage) else "",
+                    tool_calls=allowed_calls,
+                )
+                sub_state = {"messages": list(state["messages"][:-1]) + [subset_ai]}
+                out = tool_node.invoke(sub_state)
+                for m in out.get("messages") or []:
+                    if isinstance(m, ToolMessage):
+                        msgs_by_id[m.tool_call_id or ""] = m
+            tool_msgs: list[ToolMessage] = []
+            for call in pending:
+                allowed, reason = decisions.get(call["id"], (False, "工具未通过权限校验"))
+                if allowed:
+                    msg = msgs_by_id.get(call["id"])
+                    if msg is None:
+                        msg = ToolMessage(
+                            content=make_tool_result({
+                                "error": "tool_no_result", "tool": call["name"],
+                            }),
+                            tool_call_id=call["id"], name=call["name"], status="error",
+                        )
+                else:
+                    msg = ToolMessage(
+                        content=make_tool_result({
+                            "error": "permission_denied",
+                            "tool": call["name"],
+                            "reason": reason,
+                        }),
+                        tool_call_id=call["id"], name=call["name"], status="error",
+                    )
+                tool_msgs.append(msg)
             injected = self._drain_disclosure_stash(pending, disclosure_stash)
             new_msgs: list[BaseMessage] = list(tool_msgs)
             reminder_text = ""
@@ -1119,12 +1308,12 @@ class AgentRuntime:
                              for r in results],
                     io_seq=io_batch_out["seq"],
                 )
-            return {"messages": new_msgs, "traces": traces}
+            return Command(
+                goto="wrap_up" if step >= budget else "call_model",
+                update={"messages": new_msgs, "traces": traces},
+            )
 
-        def after_tools(state: HarnessState) -> Literal["call_model", "wrap_up"]:
-            return "wrap_up" if state["step"] >= budget else "call_model"
-
-        def wrap_up(state: HarnessState) -> dict[str, Any]:
+        def wrap_up(state: HarnessState) -> Command:
             """达到预算上限且仍有工具调用时，再让 LLM 汇总一次（不带工具）。"""
             with io_context(state["step"], "wrap_up"):
                 if rep:
@@ -1152,30 +1341,26 @@ class AgentRuntime:
                     self.interrupt,
                 )
                 msg_updates.append(AIMessage(content=response.content))
-                return {
-                    "messages": msg_updates,
-                    "interrupted": interrupted,
-                    "context_stats": self._context_update(
-                        pre, dict(state.get("context_stats") or {}), phase="wrap_up"
-                    ),
-                }
+                return Command(
+                    goto=END,
+                    update={
+                        "messages": msg_updates,
+                        "interrupted": interrupted,
+                        "context_stats": self._context_update(
+                            pre, dict(state.get("context_stats") or {}), phase="wrap_up"
+                        ),
+                    },
+                )
 
         graph = StateGraph(HarnessState)
-        graph.add_node("call_model", call_model)
-        graph.add_node("wrap_up", wrap_up)
+        graph.add_edge(START, "call_model")
         if tool_node is not None:
-            graph.add_node("call_tools", call_tools)
-            graph.add_edge(START, "call_model")
-            graph.add_conditional_edges(
-                "call_model", should_continue, {"call_tools": "call_tools", END: END}
-            )
-            graph.add_conditional_edges(
-                "call_tools", after_tools, {"call_model": "call_model", "wrap_up": "wrap_up"}
-            )
+            # 节点返回 Command(goto=...)，无 conditional edges；destinations 仅用于图结构展示/静态校验
+            graph.add_node("call_model", call_model, destinations=("call_tools", END))
+            graph.add_node("call_tools", call_tools, destinations=("call_model", "wrap_up"))
+            graph.add_node("wrap_up", wrap_up, destinations=(END,))
         else:
-            graph.add_edge(START, "call_model")
-            graph.add_edge("call_model", END)
-        graph.add_edge("wrap_up", END)
+            graph.add_node("call_model", call_model, destinations=(END,))
         return graph.compile(checkpointer=cp)
 
     def run(
@@ -1201,6 +1386,7 @@ class AgentRuntime:
         callbacks: Any = None,
         on_token: Callable[[str], None] | None = None,
         memory_recall: Callable[[str, int], list[dict[str, Any]]] | None = None,
+        auto_resume: bool = True,
     ) -> RunResult:
         """执行一次 LangGraph ReAct 闭环。
 
@@ -1209,6 +1395,14 @@ class AgentRuntime:
 
         ``memory_recall`` 非空时暴露 ``recall_memory`` 工具，供模型按需检索长期记忆；
         技能正文通过 ``load_skill`` 工具按需加载。
+
+        权限审批走 LangGraph ``interrupt()``：工具执行前若存在需审批的调用，图会在
+        ``call_tools`` 节点中断并保存检查点，多个工具合并为一次审批：
+
+        - ``auto_resume=True``（默认）：``run`` 内部调用统一审批回调，再用
+          ``Command(resume=...)`` 从检查点恢复，调用方无需感知中断；
+        - ``auto_resume=False``：立即返回带 ``pending_approval`` / ``thread_id`` 的
+          ``RunResult``，由调用方审批后调用 ``resume(thread_id, approvals=...)`` 恢复。
         """
         t0 = time.perf_counter()
         rep = reporter or (
@@ -1301,64 +1495,366 @@ class AgentRuntime:
                 "interrupted": False,
                 "context_stats": {},
             }
-            final = graph.invoke(initial, config=config or None)
+            session: dict[str, Any] = {
+                "graph": graph,
+                "config": config or {},
+                "disclosure": disclosure,
+                "rep": rep,
+                "t0": t0,
+                "stream_stats": stream_stats,
+                "agent_io_in": agent_io_in,
+                "chosen_tools": chosen_tools,
+                "selected_skills": selected_skills,
+                "top_memories": top_memories,
+                "budget": budget,
+                "on_token": on_token,
+                "thread_id": thread_id or "",
+            }
+            self._remember_session(thread_id or "", session)
 
-            final_messages = _to_chat_dicts(final["messages"])
-            answer = ""
-            for m in reversed(final_messages):
-                if m["role"] == "assistant" and m.get("content"):
-                    answer = m["content"]
-                    break
-            if final.get("interrupted") and not answer:
-                answer = "（已因中断信号终止）"
-            latency_ms = (time.perf_counter() - t0) * 1000
-            agent_io_out = record_io(
-                "agent_output",
-                answer=answer,
-                messages=final_messages,
-                latency_ms=round(latency_ms, 2),
-                first_token_ms=stream_stats.get("first_token_ms"),
-                steps=final["step"],
-                interrupted=bool(final.get("interrupted")),
-                loaded_skills=list(disclosure.get("loaded_skills") or []),
-                recalled_memory_ids=list(disclosure.get("recalled_memory_ids") or []),
-                context_stats=dict(final.get("context_stats") or {}),
-                io_seq=agent_io_in["seq"],
-            )
-            rep.emit(
-                "run_end",
-                message="Agent 闭环结束",
-                answer=preview(answer),
-                latency_ms=round(latency_ms, 2),
-                first_token_ms=stream_stats.get("first_token_ms"),
-                steps=final["step"],
-                interrupted=bool(final.get("interrupted")),
-                context_stats=dict(final.get("context_stats") or {}),
-                io_seq=agent_io_out["seq"],
-                io_file=agent_io_out["io_file"],
-            )
-            loaded_skills = list(disclosure.get("loaded_skills") or [])
-            used_memories = [str(m.get("memory_id", "")) for m in top_memories]
-            used_memories.extend(
-                mid for mid in (disclosure.get("recalled_memory_ids") or [])
-                if mid not in used_memories
-            )
-            return RunResult(
-                answer=answer,
-                messages=final_messages,
-                traces=[StepTrace(**t) for t in final["traces"]],
-                selected_skills=loaded_skills,
-                selected_tools=chosen_tools,
-                used_memories=used_memories,
-                latency_ms=latency_ms,
-                interrupted=bool(final.get("interrupted")),
-                context_stats=dict(final.get("context_stats") or {}),
-                run_id=rep.run_id,
-                first_token_ms=float(stream_stats.get("first_token_ms") or 0.0),
+            final = graph.invoke(initial, config=config or None)
+            pending_requests, _ = self._pending_from_result(final)
+            while pending_requests and auto_resume:
+                # 统一一次审批多个工具；审批通过后通过 Command(resume=...) 从 interrupt 检查点恢复
+                approvals = self.permissions.request_approvals(pending_requests)
+                rep.emit(
+                    "approval_resume",
+                    message="审批完成，从检查点恢复执行…",
+                    step=int((final or {}).get("step") or 0),
+                    thread_id=thread_id or "",
+                    approvals={k: v.decision for k, v in approvals.items()},
+                )
+                final = graph.invoke(Command(resume=approvals), config=config or None)
+                pending_requests, _ = self._pending_from_result(final)
+            return self._finalize(
+                final,
+                graph=graph,
+                config=config or {},
+                session=session,
+                pending_requests=pending_requests,
             )
         finally:
             if self._owns_interrupt and interrupt is None:
                 controller.restore()
+            reset_reporter(token)
+
+    # ---------- interrupt 恢复 / 检查点与时光旅行 ----------
+
+    @staticmethod
+    def _pending_from_result(
+        result: dict[str, Any] | None,
+    ) -> tuple[list[dict[str, Any]], list[Any]]:
+        """从 invoke 结果提取 interrupt：返回 (待审批工具请求列表, 原始 interrupt 列表)。"""
+        if not result:
+            return [], []
+        interrupts = list(result.get("__interrupt__") or [])
+        requests: list[dict[str, Any]] = []
+        for intr in interrupts:
+            payload = getattr(intr, "value", None)
+            if isinstance(payload, dict) and payload.get("type") == "tool_approval":
+                for req in payload.get("requests") or []:
+                    if isinstance(req, dict):
+                        requests.append(dict(req))
+        return requests, interrupts
+
+    def _remember_session(self, thread_id: str, session: dict[str, Any]) -> None:
+        if not thread_id:
+            return
+        with self._sessions_lock:
+            self._sessions[thread_id] = session
+            self._sessions.move_to_end(thread_id)
+            while len(self._sessions) > 64:
+                self._sessions.popitem(last=False)
+
+    def _current_checkpoint_id(self, graph: Any, config: dict[str, Any]) -> str:
+        try:
+            snap = graph.get_state(config)
+            cfg = getattr(snap, "config", {}) or {}
+            return str((cfg.get("configurable") or {}).get("checkpoint_id") or "")
+        except Exception:  # noqa: BLE001 - 读取检查点失败不影响主流程
+            return ""
+
+    @staticmethod
+    def _thread_config(thread_id: str, checkpoint_id: str | None = None) -> dict[str, Any]:
+        conf: dict[str, Any] = {"thread_id": thread_id}
+        if checkpoint_id:
+            conf["checkpoint_id"] = checkpoint_id
+        return {"configurable": conf}
+
+    def _finalize(
+        self,
+        final: dict[str, Any] | None,
+        *,
+        graph: Any,
+        config: dict[str, Any],
+        session: dict[str, Any],
+        pending_requests: list[dict[str, Any]] | None = None,
+        final_thread_id: str | None = None,
+    ) -> RunResult:
+        """把完成状态或 interrupt 暂停状态统一封装为 RunResult 并记录 I/O。"""
+        final = dict(final or {})
+        rep: EventReporter = session["rep"]
+        disclosure: dict[str, Any] = session["disclosure"]
+        stream_stats: dict[str, Any] = session["stream_stats"]
+        agent_io_in = session.get("agent_io_in") or {}
+        pending = list(pending_requests or [])
+        thread_id = final_thread_id or session.get("thread_id") or ""
+        checkpoint_id = self._current_checkpoint_id(graph, config)
+        final_messages = _to_chat_dicts(list(final.get("messages") or []))
+        answer = ""
+        for m in reversed(final_messages):
+            if m["role"] == "assistant" and m.get("content"):
+                answer = m["content"]
+                break
+        if final.get("interrupted") and not answer:
+            answer = "（已因中断信号终止）"
+        latency_ms = (time.perf_counter() - session["t0"]) * 1000
+        agent_io_out = record_io(
+            "agent_output",
+            answer=answer,
+            messages=final_messages,
+            latency_ms=round(latency_ms, 2),
+            first_token_ms=stream_stats.get("first_token_ms"),
+            steps=int(final.get("step") or 0),
+            interrupted=bool(final.get("interrupted")),
+            awaiting_approval=bool(pending),
+            thread_id=thread_id,
+            checkpoint_id=checkpoint_id,
+            pending_approval=pending,
+            loaded_skills=list(disclosure.get("loaded_skills") or []),
+            recalled_memory_ids=list(disclosure.get("recalled_memory_ids") or []),
+            context_stats=dict(final.get("context_stats") or {}),
+            io_seq=agent_io_in.get("seq"),
+        )
+        rep.emit(
+            "run_end",
+            message="等待工具审批（检查点已保存）" if pending else "Agent 闭环结束",
+            answer=preview(answer),
+            latency_ms=round(latency_ms, 2),
+            first_token_ms=stream_stats.get("first_token_ms"),
+            steps=int(final.get("step") or 0),
+            interrupted=bool(final.get("interrupted")),
+            awaiting_approval=bool(pending),
+            thread_id=thread_id,
+            checkpoint_id=checkpoint_id,
+            context_stats=dict(final.get("context_stats") or {}),
+            io_seq=agent_io_out["seq"],
+            io_file=agent_io_out["io_file"],
+        )
+        loaded_skills = list(disclosure.get("loaded_skills") or [])
+        top_memories = session.get("top_memories") or []
+        used_memories = [str(m.get("memory_id", "")) for m in top_memories]
+        used_memories.extend(
+            mid for mid in (disclosure.get("recalled_memory_ids") or [])
+            if mid not in used_memories
+        )
+        return RunResult(
+            answer=answer,
+            messages=final_messages,
+            traces=[StepTrace(**t) for t in (final.get("traces") or [])],
+            selected_skills=loaded_skills,
+            selected_tools=list(session.get("chosen_tools") or []),
+            used_memories=used_memories,
+            latency_ms=latency_ms,
+            interrupted=bool(final.get("interrupted")),
+            context_stats=dict(final.get("context_stats") or {}),
+            run_id=rep.run_id,
+            first_token_ms=float(stream_stats.get("first_token_ms") or 0.0),
+            pending_approval=pending,
+            thread_id=thread_id,
+            checkpoint_id=checkpoint_id,
+        )
+
+    def _reader_graph(self) -> Any:
+        """最小只读图：无会话缓存时也能通过同一 checkpointer 读取 thread 历史。"""
+        if self._reader_app is None:
+            g: StateGraph = StateGraph(HarnessState)
+            g.add_node("noop", lambda state: {})
+            g.add_edge(START, "noop")
+            g.add_edge("noop", END)
+            self._reader_app = g.compile(checkpointer=self.checkpointer)
+        return self._reader_app
+
+    def history(self, thread_id: str, *, limit: int | None = None) -> list[dict[str, Any]]:
+        """列出 thread 的检查点历史（新 -> 旧），用于定位时光旅行的 checkpoint_id。"""
+        with self._sessions_lock:
+            sess = self._sessions.get(thread_id)
+        graph = sess["graph"] if sess is not None else self._reader_graph()
+        out: list[dict[str, Any]] = []
+        try:
+            snaps = graph.get_state_history(self._thread_config(thread_id))
+        except Exception:  # noqa: BLE001
+            return out
+        for snap in snaps:
+            meta = getattr(snap, "metadata", {}) or {}
+            values = dict(getattr(snap, "values", {}) or {})
+            cfg = ((getattr(snap, "config", {}) or {}).get("configurable") or {})
+            interrupts = list(getattr(snap, "interrupts", ()) or ())
+            requests: list[dict[str, Any]] = []
+            for intr in interrupts:
+                payload = getattr(intr, "value", None)
+                if isinstance(payload, dict) and payload.get("type") == "tool_approval":
+                    requests.extend(
+                        dict(r) for r in (payload.get("requests") or []) if isinstance(r, dict)
+                    )
+            msgs = list(values.get("messages") or [])
+            out.append({
+                "checkpoint_id": str(cfg.get("checkpoint_id") or ""),
+                "step": meta.get("step"),
+                "source": str(meta.get("source") or ""),
+                "next": list(getattr(snap, "next", ()) or ()),
+                "created_at": str(getattr(snap, "created_at", "") or ""),
+                "message_count": len(msgs),
+                "last_message": preview(
+                    str(getattr(msgs[-1], "content", "")) if msgs else "", 120
+                ),
+                "answer": str(values.get("answer") or ""),
+                "interrupted": bool(values.get("interrupted")),
+                "pending_approval": requests,
+                "awaiting_approval": bool(requests),
+            })
+            if limit is not None and len(out) >= limit:
+                break
+        return out
+
+    def resume(
+        self,
+        thread_id: str,
+        approvals: Any = None,
+        *,
+        resume: Any = None,
+        auto_resume: bool = False,
+        reporter: EventReporter | None = None,
+    ) -> RunResult:
+        """从 interrupt 检查点恢复暂停的 ReAct 闭环（时光旅行现场恢复）。
+
+        - ``approvals``：``{tool_call_id 或工具名: "allow"/"allow_always"/"deny"/bool}``，
+          也接受单一决定（所有待审批工具共用）或 ``{"decisions": {...}}``；
+        - ``resume``：直接传给 ``Command(resume=...)`` 的原始值（优先于 approvals）；
+        - ``auto_resume=True``：后续若再次出现审批中断，继续用统一审批回调自动恢复。
+        """
+        with self._sessions_lock:
+            sess = self._sessions.get(thread_id)
+        if sess is None:
+            raise KeyError(
+                f"未找到可恢复的会话 thread_id={thread_id!r}：请使用创建该运行的同一 "
+                "AgentRuntime/checkpointer，或通过 build_graph()+checkpointer 自行恢复"
+            )
+        graph = sess["graph"]
+        config = dict(sess.get("config") or {})
+        config["configurable"] = {**(config.get("configurable") or {}), "thread_id": thread_id}
+        state = graph.get_state(config)
+        if not (getattr(state, "interrupts", None) or ()):
+            raise ValueError(
+                f"thread_id={thread_id!r} 当前没有等待中的 interrupt（可能已恢复完成）；"
+                "可先用 history(thread_id) 定位历史检查点，再用 time_travel() 重放"
+            )
+        if reporter is not None:
+            sess["rep"] = reporter
+        rep = sess["rep"]
+        value = resume if resume is not None else approvals
+        token = set_reporter(rep)
+        try:
+            result = graph.invoke(Command(resume=value), config)
+            pending, _ = self._pending_from_result(result)
+            guard = 0
+            while pending and auto_resume and guard < 64:
+                approvals_map = self.permissions.request_approvals(pending)
+                result = graph.invoke(Command(resume=approvals_map), config)
+                pending, _ = self._pending_from_result(result)
+                guard += 1
+            return self._finalize(
+                result, graph=graph, config=config, session=sess, pending_requests=pending
+            )
+        finally:
+            reset_reporter(token)
+
+    def time_travel(
+        self,
+        thread_id: str,
+        checkpoint_id: str | None = None,
+        *,
+        update: dict[str, Any] | None = None,
+        resume: Any = None,
+        new_thread_id: str | None = None,
+        reporter: EventReporter | None = None,
+    ) -> RunResult:
+        """时光旅行：从历史检查点重放、恢复或分叉继续执行。
+
+        - 不传 ``update``：从指定 checkpoint（默认当前）继续执行/恢复；若该检查点停在
+          审批 interrupt 上，用 ``resume``（格式同 ``resume(thread_id, approvals=...)``）恢复；
+        - 传 ``update``：以该检查点状态为基线合并更新（``messages`` 走 ``add_messages``），
+          在新分支线程 ``new_thread_id`` 上重跑，原线程历史保持不变。
+        """
+        with self._sessions_lock:
+            sess = self._sessions.get(thread_id)
+        if sess is None:
+            raise KeyError(
+                f"未找到 thread_id={thread_id!r} 的可执行会话：时光旅行需要原运行所在进程"
+                "仍持有已编译图（同一 AgentRuntime 实例）"
+            )
+        graph = sess["graph"]
+        if reporter is not None:
+            sess["rep"] = reporter
+        rep = sess["rep"]
+        token = set_reporter(rep)
+        try:
+            if update is None:
+                config = dict(sess.get("config") or {})
+                config["configurable"] = {
+                    **(config.get("configurable") or {}),
+                    "thread_id": thread_id,
+                }
+                if checkpoint_id:
+                    config["configurable"]["checkpoint_id"] = checkpoint_id
+                cmd = Command(resume=resume) if resume is not None else None
+                result = graph.invoke(cmd, config)
+                if result is None:
+                    snap = graph.get_state(config)
+                    result = dict(snap.values or {})
+                pending, _ = self._pending_from_result(result)
+                return self._finalize(
+                    result, graph=graph, config=config, session=sess,
+                    pending_requests=pending,
+                )
+            snap = graph.get_state(self._thread_config(thread_id, checkpoint_id))
+            values = dict(snap.values or {})
+            if not values:
+                raise ValueError(f"检查点 {checkpoint_id!r} 不存在或状态为空")
+            messages = list(values.get("messages") or [])
+            upd_msgs = update.get("messages")
+            if upd_msgs:
+                coerced = (
+                    list(upd_msgs)
+                    if all(isinstance(m, BaseMessage) for m in upd_msgs)
+                    else _from_chat_dicts(list(upd_msgs))
+                )
+                messages = list(add_messages(messages, coerced))
+            seed: dict[str, Any] = {
+                "messages": messages,
+                "step": int(values.get("step") or 0),
+                "traces": list(values.get("traces") or []),
+                "answer": str(values.get("answer") or ""),
+                "interrupted": bool(values.get("interrupted")),
+                "context_stats": dict(values.get("context_stats") or {}),
+            }
+            for k, v in update.items():
+                if k != "messages":
+                    seed[k] = v
+            branch_id = new_thread_id or f"{thread_id}:fork:{uuid.uuid4().hex[:6]}"
+            branch_cfg: dict[str, Any] = dict(sess.get("config") or {})
+            branch_cfg["configurable"] = {"thread_id": branch_id}
+            branch_sess = dict(sess)
+            branch_sess["config"] = branch_cfg
+            branch_sess["thread_id"] = branch_id
+            self._remember_session(branch_id, branch_sess)
+            result = graph.invoke(seed, branch_cfg)
+            pending, _ = self._pending_from_result(result)
+            return self._finalize(
+                result, graph=graph, config=branch_cfg, session=branch_sess,
+                pending_requests=pending, final_thread_id=branch_id,
+            )
+        finally:
             reset_reporter(token)
 
     def stats(self) -> dict[str, Any]:
@@ -1369,6 +1865,9 @@ class AgentRuntime:
             "model": self.model_name,
             "max_steps": self.cfg.max_steps,
             "graph": "LangGraph StateGraph",
+            "graph_routing": "Command",
+            "time_travel": True,
+            "checkpoint_sessions": len(self._sessions),
             "checkpointer": type(self.checkpointer).__name__ if self.checkpointer else None,
             "token_window": self.cfg.token_window_for(self.model_name),
             "tool_parallel": self.cfg.tool_parallel,

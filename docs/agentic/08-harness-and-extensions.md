@@ -45,9 +45,23 @@ with LocalStore(cfg.db_path) as store:
 
 不使用 `AgenticPipeline`，直接用 `AgentRuntime` + 自己的 skills/tools 即可；`AgentRuntime` 不依赖意图路由、知识库或记忆表，是纯通用 LangGraph ReAct 引擎。
 
-## LangGraph 进阶：checkpointer 与流式
+## LangGraph 进阶：Command 编排、interrupt 审批与时光旅行
 
-`AgentRuntime` 底层是 LangGraph `StateGraph`，节点为 `call_model`（LLM 决策）、`call_tools`（默认 `ParallelToolNode` 并发保序执行工具，`tool_parallel=false` 时退化为 `SequentialToolNode`）、`wrap_up`（预算耗尽时汇总），由 `should_continue` / `after_tools` 条件边控制循环。
+`AgentRuntime` 底层是 LangGraph `StateGraph`，节点为 `call_model`（LLM 决策）、`call_tools`（默认 `ParallelToolNode` 并发保序执行工具，`tool_parallel=false` 时退化为 `SequentialToolNode`）、`wrap_up`（预算耗尽时汇总）。节点通过 `Command(goto=..., update=...)` 声明式路由（不再使用 `add_conditional_edges` / `should_continue` / `after_tools`）：
+
+```
+START -> call_model --Command(goto="call_tools")--> call_tools --Command(goto="call_model")--> call_model
+                 \--(无 tool_calls / 中断)---> END        \--(step >= budget)---> wrap_up --Command--> END
+```
+
+### 权限审批：LangGraph interrupt + 统一批量授权
+
+工具执行前的权限校验在 `call_tools` 节点内完成纯判定（`PermissionManager.evaluate`，返回 `allow / ask / deny`）：
+
+- `allow`：直接执行；`deny`：不执行，直接构造 `permission_denied` 的 `ToolMessage` 反馈给模型；
+- `ask`：同批多个待审批工具**合并为一次 `interrupt({"type": "tool_approval", "requests": [...]})`**，图状态落检查点后暂停；每个 `ToolMessage` 仍按 LLM 的 `tool_calls` 顺序组装。
+- 恢复时通过 `Command(resume=...)` 传入 `{tool_call_id 或工具名: "allow" | "allow_always" | "deny"}`（也支持单一决定或 `{"decisions": {...}}` 应用到整批），节点从检查点现场继续：`allow_always` 记入会话允许表，拒绝的工具返回 `permission_denied`，获批的工具才真正执行。
+- `run()` 默认 `auto_resume=True`：内部用 `PermissionManager.request_approvals()` 统一询问一次（CLI 终端会一次性列出整批工具，可 `y` 全部允许 / `a` 全部始终允许 / `n` 全部拒绝 / `s` 逐个确认），再自动 `Command(resume=...)` 恢复，因此调用方与 CLI 无需感知中断；`auto_resume=False` 时立即返回带 `pending_approval`、`thread_id`、`checkpoint_id` 的 `RunResult`，由外部审批后 `resume()`。
 
 ```python
 from langgraph.checkpoint.memory import InMemorySaver
@@ -57,16 +71,37 @@ cfg = AgenticConfig.load()
 registry = ToolRegistry(cfg)
 # ... 注册 tools ...
 
-checkpointer = InMemorySaver()
+checkpointer = InMemorySaver()          # 不传时 Runtime 默认内置一个 InMemorySaver
 rt = AgentRuntime(cfg, registry, checkpointer=checkpointer)
-res = rt.run("北京今天多少度？", thread_id="user-1")  # 按 thread_id 持久化状态
+
+# 1) 外部审批模式：图在 interrupt 处暂停并保存检查点
+paused = rt.run("帮我建工单", tool_names=["create_ticket"], thread_id="t-1", auto_resume=False)
+if paused.awaiting_approval:
+    req = paused.pending_approval[0]    # {"tool_call_id", "name", "arguments", ...}
+    done = rt.resume("t-1", approvals={req["tool_call_id"]: "allow"})
+
+# 2) 时光旅行：查看检查点历史 / 从历史检查点重放 / 分叉重跑
+for cp in rt.history("t-1"):
+    print(cp["checkpoint_id"], cp["step"], cp["next"], cp["awaiting_approval"])
+rt.time_travel("t-1", checkpoint_id="<cp_id>")                       # 重放该检查点之后的节点
+rt.time_travel("t-1", checkpoint_id="<cp_id>", resume={...})          # 停在审批中断的检查点现场恢复
+fork = rt.time_travel(                                                # 带 update 分叉到新线程，原线程不变
+    "t-1", checkpoint_id="<cp_id>",
+    update={"messages": [{"role": "user", "content": "换一个问题"}]},
+)
+print(fork.thread_id)                                                  # "t-1:fork:<suffix>"
 
 # 直接拿到编译后的 LangGraph 图，使用 stream / get_state 等原生能力
 graph = rt.build_graph(registry.list_schemas(), list(registry._tools), cfg.max_steps)
 print(sorted(graph.get_graph().nodes.keys()))   # ['__end__', '__start__', 'call_model', 'call_tools', 'wrap_up']
 ```
 
-`run()` 仍兼容原有全部参数（`history` / `memories` / `skills` / `tool_names` / `max_steps` / `base_prompt`），并新增 `checkpointer` 与 `thread_id` 两个可选参数；不传时行为与改造前完全一致。
+约束与说明：
+
+- `resume()` / `time_travel()` 需要原运行所在进程仍持有已编译图（同一 `AgentRuntime` 实例，最多保留最近 64 个会话）；`history()` 除此之外还可用同一 checkpointer 跨实例只读查询；
+- 图编译时未传 checkpointer 时 Runtime 默认使用 `InMemorySaver`；生产环境跨进程恢复可注入持久化 checkpointer（如 SQLite/Postgres Saver）；
+- `RunResult` 新增 `pending_approval` / `awaiting_approval` / `thread_id` / `checkpoint_id`；`agent_output` IO 记录同步写入这些字段；
+- `approval_resume` 事件标记审批后恢复，`permission_request` 只在首次中断时发出（恢复重跑节点不会重复）。
 
 ## 流式输出（token 级）与同步/异步取舍
 
@@ -100,6 +135,7 @@ resp = pipe.handle("年假怎么申请？", session_id="s1", on_token=lambda del
 | 工具描述与入参 Schema | `ToolRegistry.register(fn=...)` 通过 `_infer_schema()` 从函数签名、类型注解（Annotated/Optional/Literal/list 等）与 docstring `Args:` 生成 JSON Schema；`ChatOpenAI.bind_tools(schemas)` 按 OpenAI 协议拼为请求顶层 `tools[].function.{name,description,parameters}` 传给模型（不写入 system/user 消息），同时 `agent_io.jsonl` 的 `llm_input.tool_schemas` 落盘 | — |
 | 多工具并发保序 | `ParallelToolNode` 用线程池并发执行，按 LLM 初始 tool_calls 顺序收集 ToolMessage；`LocalStore`/`HybridStore` 共享 RLock 保证 SQLite 线程安全 | `tool_parallel` |
 | Ctrl+C 终止 | `InterruptController` 捕获 SIGINT 置位，每轮 LLM 调用后检查并优雅收尾（`RunResult.interrupted=True`），结束时恢复原 handler | 构造参数 `interrupt` |
+| 工具审批与恢复 | `call_tools` 节点内 `evaluate()` 纯判定，`ask` 合并为一次 `interrupt()`；`Command(resume=...)` 从检查点恢复，支持批量统一授权与 `allow_always` 会话记忆；`history/resume/time_travel` 支持时光旅行 | `permissions.*`、`checkpointer`、`auto_resume` |
 
 ```python
 from src.agentic.harness import AgentRuntime, InterruptController, ContextManager

@@ -284,6 +284,20 @@ def _parse_approval(raw: ApprovalResult | bool | str | None) -> tuple[ApprovalCh
     return "deny", ""
 
 
+# 对外公开别名：Harness 恢复 interrupt 时复用同一套审批结果解析
+parse_approval = _parse_approval
+
+
+def _normalize_approval_value(raw: Any) -> ApprovalResult:
+    """把审批返回值（含 dict 形式）归一化为 ApprovalResult。"""
+    if isinstance(raw, dict):
+        choice, note = parse_approval(raw.get("decision", raw.get("choice")))
+        reason = str(raw.get("reason") or note or "")
+        return ApprovalResult(choice, reason)
+    choice, note = parse_approval(raw)
+    return ApprovalResult(choice, note)
+
+
 class PermissionManager:
     """执行前权限闸门 + 审批回调调度。
 
@@ -319,6 +333,121 @@ class PermissionManager:
         with self._lock:
             self._session_allow.clear()
             self._session_deny.clear()
+
+    def remember_allow(self, tool_name: str) -> None:
+        """记录本会话始终允许的工具（allow_always 生效）。"""
+        with self._lock:
+            self._session_deny.discard(tool_name)
+            self._session_allow.add(tool_name)
+
+    def remember_deny(self, tool_name: str) -> None:
+        """记录本会话拒绝的工具。"""
+        with self._lock:
+            self._session_allow.discard(tool_name)
+            self._session_deny.add(tool_name)
+
+    def evaluate(
+        self, tool_name: str, arguments: dict[str, Any] | None = None
+    ) -> tuple[PermissionDecision, str]:
+        """纯判定（不触发交互审批）：返回 ``(allow|ask|deny, reason)``。
+
+        LangGraph Harness 在工具执行节点内先调用本方法完成前置校验，
+        再把所有 ``ask`` 的工具合并为一次 ``interrupt()`` 审批。
+        """
+        if not self.config.enabled and self.approval_handler is None:
+            return "allow", "permissions_disabled"
+        with self._lock:
+            if tool_name in self._session_allow:
+                return "allow", "session_allow"
+            if tool_name in self._session_deny:
+                return "deny", "session_deny"
+        decision = self.config.decide(tool_name, arguments or {})
+        if decision == "deny":
+            return "deny", f"工具 {tool_name} 被权限策略拒绝（mode={self.mode}）"
+        if decision == "allow":
+            return "allow", "allowed"
+        return "ask", f"工具 {tool_name} 需要审批（mode={self.mode}）"
+
+    def _normalize_batch(
+        self, raw_map: Any, requests: list[dict[str, Any]]
+    ) -> dict[str, ApprovalResult]:
+        """把批量审批回调返回值归一化为 {tool_call_id: ApprovalResult}。"""
+        out: dict[str, ApprovalResult] = {}
+        items = raw_map
+        if isinstance(items, dict) and isinstance(items.get("decisions"), dict):
+            items = items["decisions"]
+        if not isinstance(items, dict):
+            scalar = _normalize_approval_value(items)
+            for r in requests:
+                rid = str(r.get("tool_call_id") or r.get("name") or "")
+                if scalar.decision == "allow_always":
+                    self.remember_allow(str(r.get("name") or ""))
+                out[rid] = ApprovalResult(scalar.decision, scalar.reason)
+            return out
+        for r in requests:
+            rid = str(r.get("tool_call_id") or r.get("name") or "")
+            name = str(r.get("name") or "")
+            raw = items.get(rid)
+            if raw is None:
+                raw = items.get(name)
+            if raw is None:
+                out[rid] = ApprovalResult("deny", "未收到审批结果")
+                continue
+            result = _normalize_approval_value(raw)
+            if result.decision == "allow_always":
+                self.remember_allow(name)
+            out[rid] = result
+        return out
+
+    def request_approvals(
+        self, requests: list[dict[str, Any]]
+    ) -> dict[str, ApprovalResult]:
+        """对一批待审批工具调用统一发起一次审批（不触发 LangGraph 事件）。
+
+        回调优先级：
+        1. ``approval_handler.approve_batch(requests, mode)``：一次交互授权多个工具；
+        2. 旧版单工具回调 ``approval_handler(tool, args, mode)``：逐个询问；
+        3. 无审批通道：全部拒绝并给出可读原因。
+        返回 ``{tool_call_id: ApprovalResult}``；``allow_always`` 会写入会话允许表。
+        """
+        out: dict[str, ApprovalResult] = {}
+        if not requests:
+            return out
+        handler = self.approval_handler
+        if handler is None:
+            reason = "当前无交互审批通道，已拒绝执行（可在交互终端运行或使用 auto 模式）"
+            for r in requests:
+                rid = str(r.get("tool_call_id") or r.get("name") or "")
+                out[rid] = ApprovalResult("deny", reason)
+            return out
+
+        batch = getattr(handler, "approve_batch", None)
+        if callable(batch):
+            try:
+                raw_map = batch(requests, self.mode)
+            except Exception as exc:  # noqa: BLE001 - 审批异常一律按拒绝处理
+                reason = f"审批异常: {exc}"
+                for r in requests:
+                    rid = str(r.get("tool_call_id") or r.get("name") or "")
+                    out[rid] = ApprovalResult("deny", reason)
+                return out
+            return self._normalize_batch(raw_map, requests)
+
+        with self._lock:
+            for r in requests:
+                rid = str(r.get("tool_call_id") or r.get("name") or "")
+                name = str(r.get("name") or "")
+                args = dict(r.get("arguments") or {})
+                try:
+                    raw = handler(name, args, self.mode)
+                except Exception as exc:  # noqa: BLE001
+                    choice, note = "deny", f"审批异常: {exc}"
+                else:
+                    choice, note = parse_approval(raw)
+                if choice == "allow_always":
+                    self.remember_allow(name)
+                out[rid] = ApprovalResult(choice, note)
+        return out
 
     def decide(self, tool_name: str, arguments: dict[str, Any] | None = None) -> PermissionDecision:
         with self._lock:

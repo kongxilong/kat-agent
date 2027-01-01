@@ -131,7 +131,7 @@ with LocalStore(cfg.db_path, dim=cfg.embed_dim) as store:
 | [03 · 命令行子命令参考](agentic/03-cli-reference.md) | 所有脚本化子命令与参数示例 |
 | [04 · 会话目录、切换、运行日志与 token 账本](agentic/04-sessions-and-logs.md) | 三来源会话目录、启动选择、标识分层、`session_id` 日志、`usage.jsonl` 与 `agent_io.jsonl` 完整 I/O |
 | [05 · 模型配置、fallback_model 与 token 统计](agentic/05-model-and-fallback.md) | LLM 参数、`fallback_model`/`fallbacks`、`/model`、`/stat` |
-| [06 · 工具执行前权限校验与审批](agentic/06-permissions.md) | 权限模式、allow/ask/deny 规则、CLI 审批闭环 |
+| [06 · 工具执行前权限校验与审批](agentic/06-permissions.md) | 权限模式、allow/ask/deny 规则、触发条件、LangGraph interrupt 批量审批与检查点恢复、程序化 API、事件审计 |
 | [07 · 本地 LangSmith 兼容可观测](agentic/07-local-tracing.md) | 本地 Run 树、Web UI、自托管可选与云端防护 |
 | [08 · 扩展 Skills / Tools、LangGraph 进阶与稳定性](agentic/08-harness-and-extensions.md) | Skill/Tool 扩展、checkpointer、fallback/上下文压缩/并发/中断 |
 | [09 · MCP Server、配置与 Runtime 接入](agentic/09-mcp.md) | MCP 协议 Server/Client、`AGENTIC.mcp` 配置、`mcp_<tool>` 注册与调用前剥离前缀 |

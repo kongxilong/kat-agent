@@ -1007,6 +1007,72 @@ class _ApprovalBridge:
             if sp is not None and getattr(sp, "_enabled", False):
                 sp.start("正在理解问题…")
 
+    def approve_batch(
+        self, requests: list[dict[str, Any]], mode: str
+    ) -> dict[str, ApprovalResult]:
+        """统一发起一次审批：多个工具合并展示，可一次授权全部或逐个确认。
+
+        Harness 通过 LangGraph ``interrupt()`` 暂停后，把同批需审批的工具合并为
+        ``requests`` 请求本方法；返回 ``{tool_call_id: ApprovalResult}`` 作为
+        ``Command(resume=...)`` 的恢复值。
+        """
+        if not requests:
+            return {}
+        if len(requests) == 1:
+            r = requests[0]
+            rid = str(r.get("tool_call_id") or r.get("name") or "")
+            return {rid: self(str(r.get("name") or ""), dict(r.get("arguments") or {}), mode)}
+        sp = self.spinner_box.get("current")
+        if sp is not None:
+            sp.stop()
+        try:
+            self.say(_color(f"\n[工具审批] 共 {len(requests)} 个工具需要确认（mode={mode}）", _Ansi.YELLOW))
+            for i, r in enumerate(requests, 1):
+                args_text = json.dumps(r.get("arguments") or {}, ensure_ascii=False, default=str)
+                self.say(_color(f"  {i}. {r.get('name')}  参数: {args_text[:400]}", _Ansi.DIM))
+            prompt = (
+                "  统一授权? 全部允许本次 [y] / 全部本会话始终允许 [a] / "
+                "全部拒绝 [n] / 逐个确认 [s]: "
+            )
+            try:
+                raw = self.read(_color(prompt, _Ansi.CYAN)).strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                self.say(_color("  审批中断，已全部拒绝执行。", _Ansi.RED))
+                return {
+                    str(r.get("tool_call_id") or r.get("name") or ""): ApprovalResult("deny", "输入中断")
+                    for r in requests
+                }
+            if raw in ("y", "yes", "1", "允许", "同意"):
+                for r in requests:
+                    self.say(_color(f"  [已允许] {r.get('name')}", _Ansi.GREEN))
+                return {
+                    str(r.get("tool_call_id") or r.get("name") or ""): ApprovalResult("allow")
+                    for r in requests
+                }
+            if raw in ("a", "always", "allow_always", "始终允许", "总是允许"):
+                for r in requests:
+                    self.say(_color(f"  [本会话始终允许] {r.get('name')}", _Ansi.GREEN))
+                return {
+                    str(r.get("tool_call_id") or r.get("name") or ""): ApprovalResult("allow_always")
+                    for r in requests
+                }
+            if raw in ("s", "one", "逐个", "逐个确认"):
+                return {
+                    str(r.get("tool_call_id") or r.get("name") or ""): self(
+                        str(r.get("name") or ""), dict(r.get("arguments") or {}), mode
+                    )
+                    for r in requests
+                }
+            for r in requests:
+                self.say(_color(f"  [已拒绝] {r.get('name')}", _Ansi.RED))
+            return {
+                str(r.get("tool_call_id") or r.get("name") or ""): ApprovalResult("deny")
+                for r in requests
+            }
+        finally:
+            if sp is not None and getattr(sp, "_enabled", False):
+                sp.start("正在理解问题…")
+
 
 def _print_permissions(cfg: AgenticConfig, pipe: Any, say: Callable[[Any], None]) -> None:
     pc = cfg.permissions

@@ -83,4 +83,10 @@
 # 全局运行控制：关闭 spinner / 关闭流式输出 / 调整日志级别与目录
 .venv/bin/python -m src.agentic.cli --no-spinner --no-stream --log-level DEBUG --log-dir data/logs chat "年假怎么申请？"
 # 流式输出默认开启（token 到达即打印）；也可用 AGENTIC.stream=false 或 KAT_AGENTIC_STREAM=0 关闭
+
+# 工具权限审批：交互终端内用 /permissions 查看或热切换；启动参数指定模式
+# （完整用法、触发条件、interrupt 恢复与程序化 API 见 docs/agentic/06-permissions.md）
+.venv/bin/python -m src.agentic.cli repl --permission-mode default
+>>> /permissions test create_ticket
+>>> /permissions mode ask
 ```

@@ -22,3 +22,5 @@
 | [0.1.0.16](0.1.0.16/UPDATE.md) | 2026-12-31 | tools 统一走 OpenAI 顶层 `tools` 协议字段，移除 user 消息中的 `<tools>` 文本块，避免重复注入 |
 | [0.1.0.17](0.1.0.17/UPDATE.md) | 2026-12-31 | `/traces --serve` 加载优化：递归 CTE 替代逐棵树全表扫描、默认加载 5 个请求；UI 完整展示全部 ID，不截断 |
 | [0.1.0.18](0.1.0.18/UPDATE.md) | 2026-12-31 | 对齐 Claude 渐进式披露：System 仅放技能目录，技能正文/长期记忆改由 `load_skill`/`recall_memory` 工具按需加载并以 `<system-reminder>` 注入当前轮；消息顺序恢复 `system -> 历史 -> 最新 user` |
+| [0.1.0.19](0.1.0.19/UPDATE.md) | 2027-01-01 | Harness 图编排改 Command 路由并支持时光旅行；权限审批改 LangGraph interrupt + 检查点现场恢复；多工具合并一次统一审批 |
+| [0.1.0.20](0.1.0.20/UPDATE.md) | 2027-01-01 | 补齐权限审批使用文档：触发条件矩阵、interrupt 批量审批与恢复、程序化 API、事件排查 |
