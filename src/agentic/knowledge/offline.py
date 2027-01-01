@@ -22,6 +22,7 @@ import numpy as np
 from ..config import AgenticConfig
 from ..llm import ChatModel, LLMResponse, create_chat_model
 from ..observability import emit
+from ..prompts import prompt_loader
 from ..storage import LocalStore, now_iso
 from ..retrieval.chunker import chunk_text
 from ..retrieval.embedder import LocalEmbedder
@@ -69,7 +70,7 @@ class KnowledgeIngestor:
         try:
             resp: LLMResponse = self.llm.invoke(
                 [
-                    {"role": "system", "content": "用 1-2 句话写出这段知识可能回答的用户问题，只输出问题。"},
+                    {"role": "system", "content": prompt_loader.get_prompt("hyde_question")},
                     {"role": "user", "content": text[:800]},
                 ]
             )

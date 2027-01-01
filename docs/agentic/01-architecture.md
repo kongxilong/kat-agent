@@ -44,7 +44,9 @@
 
 - 成本递增：规则匹配 → `cache_kv` 精准缓存 → `cache_vec` 向量语义缓存 → 小模型分类（`llm.enabled` 时启用）。
 - 三类分流：`chitchat`（寒暄）、`handoff`（投诉/转人工，自动建工单）、`qa`（复杂问答）。
+- 防误判约束：规则层先识别“回顾历史/明确追问”（如「我上次问了什么？」「聊到哪里了？」）与“寒暄词 + 明确提问”的混合问句，均判为 `qa` 而非 `chitchat`；模型分类结果还会经 `looks_like_question / is_history_question / is_pure_chitchat` 做 guard 兜底纠正，避免把追问误判成闲聊导致语义缓存跳过问答。
 - 改写：指代补全、同义词替换、Step-forward；真实 LLM 下做语义改写，离线走规则。
+- 所有 Prompt 文本集中在 `src/agentic/prompts/templates/*.md`（Jinja2 模板），经 `prompt_loader.get_prompt(name, **kw)` 读取，可用 `KAT_AGENTIC_PROMPTS_DIR` 指向自定义模板目录。
 
 ### 2. Agent Harness 与 Runtime（`harness/`）
 

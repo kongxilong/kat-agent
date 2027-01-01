@@ -13,6 +13,7 @@ from typing import Any, Iterable
 
 from ..config import AgenticConfig
 from ..llm import ChatModel, create_chat_model
+from ..prompts import prompt_loader
 
 SYNONYMS: dict[str, str] = {
     "咋": "如何", "怎么弄": "如何操作", "多久": "多长时间", "几号": "具体日期",
@@ -76,11 +77,7 @@ class QueryRewriter:
             try:
                 resp = self.llm.invoke(
                     [
-                        {"role": "system", "content": (
-                            "你是多轮对话查询改写器。结合对话历史，把当前问题改写为独立、完整、"
-                            "适合知识库检索的问题；做指代消解与必要同义词替换，可适度 Step-forward 抽象，"
-                            "只输出改写后的问题。"
-                        )},
+                        {"role": "system", "content": prompt_loader.get_prompt("query_rewriter")},
                         {"role": "user", "content": (
                             f"历史：\n{self._format_history(turns)}\n\n当前问题：{query}"
                         )},

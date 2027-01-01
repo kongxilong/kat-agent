@@ -16,6 +16,7 @@ from typing import Any
 from ..config import AgenticConfig
 from ..llm import ChatModel, create_chat_model
 from ..observability import emit
+from ..prompts import prompt_loader
 from .online import HybridRetriever, RetrievedHit
 
 logger = logging.getLogger(__name__)
@@ -64,10 +65,7 @@ class CRAGReflector:
         try:
             resp = self.llm.invoke(
                 [
-                    {"role": "system", "content": (
-                        "评估检索证据是否足以回答用户问题。只输出 JSON："
-                        "{\"label\": \"correct|ambiguous|incorrect\", \"score\": 0~1}。"
-                    )},
+                    {"role": "system", "content": prompt_loader.get_prompt("crag_evidence_eval")},
                     {"role": "user", "content": f"问题：{query}\n\n证据：\n{context}"},
                 ]
             )
@@ -91,9 +89,7 @@ class CRAGReflector:
         try:
             resp = self.llm.invoke(
                 [
-                    {"role": "system", "content": (
-                        "把用户问题改写为更通用、更利于知识库检索的查询，补全省略与同义词，只输出改写后的问题。"
-                    )},
+                    {"role": "system", "content": prompt_loader.get_prompt("crag_query_rewrite")},
                     {"role": "user", "content": query},
                 ]
             )
@@ -136,10 +132,7 @@ class CRAGReflector:
             try:
                 resp = self.llm.invoke(
                     [
-                        {"role": "system", "content": (
-                            "严格基于检索证据回答用户问题，标注依据来源 doc_id；"
-                            "若证据不足请明确说明无法确认，不要编造。"
-                        )},
+                        {"role": "system", "content": prompt_loader.get_prompt("crag_answer")},
                         {"role": "user", "content": f"问题：{query}\n\n证据：\n{context}"},
                     ]
                 )

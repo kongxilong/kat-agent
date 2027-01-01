@@ -14,6 +14,7 @@ from .runtime import (
     render_transcript,
 )
 from .skills import Skill, load_skills, select_top_k
+from .self_tools import SELF_TOOL_NAMES, register_self_tools
 from .spinner import DEFAULT_EVENT_MESSAGES, Spinner
 from .tools import MCP_TOOL_PREFIX, ToolRegistry, ToolSpec, make_tool_result, strip_mcp_prefix
 
@@ -24,6 +25,7 @@ __all__ = [
     "InterruptController", "ApprovalResult", "PermissionConfig",
     "PermissionManager", "PermissionMode",
     "Skill", "load_skills", "select_top_k",
+    "SELF_TOOL_NAMES", "register_self_tools",
     "ToolRegistry", "ToolSpec", "make_tool_result", "MCP_TOOL_PREFIX", "strip_mcp_prefix",
     "Spinner", "DEFAULT_EVENT_MESSAGES",
 ]

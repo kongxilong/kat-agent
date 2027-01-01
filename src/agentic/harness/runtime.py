@@ -52,6 +52,7 @@ from langgraph.prebuilt.tool_node import get_config_list
 from langgraph.types import Command, interrupt
 
 from ..config import AgenticConfig, LLMConfig
+from ..prompts import prompt_loader
 from ..llm import (
     ChatModel,
     FallbackChatModel,
@@ -96,6 +97,7 @@ from .disclosure import (
     wrap_system_reminder,
 )
 from .interrupt import InterruptController
+from .self_tools import SELF_TOOL_NAMES
 from .skills import Skill
 from .tools import ToolRegistry, make_tool_result
 
@@ -436,7 +438,7 @@ class AgentRuntime:
         由于目录内容在一次会话中保持稳定，``system + tools + 历史`` 可命中
         服务端前缀缓存。
         """
-        base = base_prompt or "你是一个可靠、简洁的 AI 助手，基于给定信息与工具回答用户问题。"
+        base = base_prompt or prompt_loader.get_prompt("system_assistant")
         catalog = list(skills) if skills is not None else list(self.skills)
         parts = [base]
         skill_block = build_skill_catalog(catalog)
@@ -563,12 +565,13 @@ class AgentRuntime:
             if kind == "skill":
                 name = str(item.get("name", "")).strip()
                 blocks.append(
-                    f"以下为已通过 load_skill 加载的技能 `{name}` 全文，请严格遵循其中说明：\n{block}"
+                    prompt_loader.get_prompt(
+                        "disclosure_skill_notice", name=name, block=block
+                    )
                 )
             elif kind == "memory":
                 blocks.append(
-                    "以下为通过 recall_memory 按需召回的长期记忆（仅在与当前请求相关时使用，"
-                    f"无关内容请忽略）：\n{block}"
+                    prompt_loader.get_prompt("disclosure_memory_notice", block=block)
                 )
         return wrap_system_reminder(blocks)
 
@@ -788,6 +791,9 @@ class AgentRuntime:
             # MCP 工具视为普通 tool 一并传给模型（即使 skill 声明了别的工具也始终附加）
             mcp_tools = self.registry.mcp_tool_names()
             chosen_tools = list(dict.fromkeys(chosen_tools + mcp_tools))
+            # Agent 自省工具（使用文档 / 工具 / 技能 / 当前模式）已注册时始终附加
+            self_tools = [n for n in SELF_TOOL_NAMES if n in self.registry._tools]
+            chosen_tools = list(dict.fromkeys(chosen_tools + self_tools))
 
         # 内部披露工具：技能目录非空即可按需加载；提供记忆回调才暴露 recall_memory
         harness_names: list[str] = []

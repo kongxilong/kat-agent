@@ -50,7 +50,7 @@ LLM 返回 tool_calls（可能多个）
 | `ask` | 无 | `*` | 无 | 所有工具调用都要确认 |
 | `deny` | 无 | 无 | `*` | 拒绝一切工具调用 |
 
-只读工具（`_READ_ONLY_TOOLS`）：`knowledge_search`、`crag_reflect`、`query_order`、`load_skill`、`recall_memory`。
+只读工具（`_READ_ONLY_TOOLS`）：`knowledge_search`、`crag_reflect`、`query_order`、`load_skill`、`recall_memory`，以及 Agent 自省工具 `agent_docs`、`list_tools`、`list_skills`、`agent_status`（均不修改任何状态，永不触发审批；详见 [08 · 扩展 Skills / Tools](08-harness-and-extensions.md)）。
 非只读（`_WRITE_TOOLS` 语义上的写操作）：`knowledge_ingest`、`create_ticket`、以及所有 `mcp_<tool>` 与自定义工具。
 
 ## 3. 规则优先级

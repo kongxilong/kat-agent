@@ -17,10 +17,29 @@ from typing import Any
 
 from ..config import AgenticConfig
 from ..llm import ChatModel, create_chat_model
+from ..prompts import prompt_loader
 from .cache import CacheHit, SemanticCache
 from .rewrite import QueryRewriter, RewriteResult
 
 INTENT_LABELS = ("chitchat", "handoff", "qa")
+
+# 明确提问的信号：问号或常见疑问词
+_QUESTION_RE = re.compile(
+    r"[?？]|什么|啥|哪|吗|呢|多少|多久|怎么|如何|为什么|为何|是否|可否|能否|几|谁|何时"
+)
+# 指代对话历史 / 上下文的信号（“我上次问了什么”“聊到哪里了”等）
+_HISTORY_REF_RE = re.compile(
+    r"上次|上回|刚才|刚刚|之前|前面|上一轮|上一条|上一个问题|上文|前文|"
+    r"聊到哪|说到哪|问到哪|对话历史|聊天记录|"
+    r"我(?:问|说)了(?:什么|啥|哪些)|我们(?:聊|说|谈)了?|回顾|总结一下"
+)
+# 纯寒暄词与语气词：从句子中剥离后若几乎无剩余内容，才视为纯闲聊
+_CHITCHAT_WORDS = (
+    "thank you", "thanks", "hello", "早上好", "上午好", "下午好", "晚上好", "晚安",
+    "你好", "您好", "在吗", "谢谢", "多谢", "感谢", "再见", "拜拜", "哈喽", "hi", "hey",
+    "bye", "好的", "嗯", "哦", "啊", "啦", "呀", "呢", "吗", "吧", "了", "的", "哈",
+)
+_PUNCT_RE = re.compile(r"[\s!！。.,，?？~～、…:：;；]+")
 
 
 @dataclass
@@ -46,11 +65,45 @@ class IntentRouter:
         self.rewriter = rewriter or QueryRewriter(self.cfg)
         self.llm = llm or create_chat_model(self.cfg.llm)
 
+    def looks_like_question(self, query: str) -> bool:
+        """用户是否在明确提问（含问号或疑问词）。"""
+        return bool(_QUESTION_RE.search(str(query or "")))
+
+    def is_pure_chitchat(self, query: str) -> bool:
+        """剥离寒暄词与语气词后几乎无剩余内容，才算纯闲聊（避免误杀带寒暄的提问）。"""
+        text = str(query or "").strip().lower()
+        if not text:
+            return False
+        for word in sorted(
+            set(_CHITCHAT_WORDS) | {str(k).lower() for k in self.cfg.chitchat_keywords},
+            key=len,
+            reverse=True,
+        ):
+            if word:
+                text = text.replace(word, "")
+        text = _PUNCT_RE.sub("", text)
+        return len(text) <= 1
+
+    def is_history_question(self, query: str) -> bool:
+        """是否在询问/引用此前的对话历史（如“我上次问了什么？”“聊到哪里了？”）。"""
+        text = str(query or "")
+        if not _HISTORY_REF_RE.search(text):
+            return False
+        if self.is_pure_chitchat(text):
+            return False
+        return True
+
     def rule_classify(self, query: str) -> str | None:
         low = query.lower().strip()
         if any(k in low for k in self.cfg.handoff_keywords):
             return "handoff"
-        if any(k in low for k in self.cfg.chitchat_keywords) and len(low) <= 20:
+        # 询问历史 / 明确提问：不能被寒暄关键词误判为闲聊，直接归入 qa
+        if self.is_history_question(low):
+            return "qa"
+        has_chitchat_kw = any(k in low for k in self.cfg.chitchat_keywords)
+        if has_chitchat_kw and len(low) <= 20:
+            if self.looks_like_question(low) and not self.is_pure_chitchat(low):
+                return "qa"
             return "chitchat"
         # 寒暄/礼貌语正则兜底
         if re.fullmatch(r"[\s!！。.,，?？~～]*(你好|您好|hi|hello|在吗|谢谢|多谢|再见|bye)[\s!！。.,，?？~～]*", low):
@@ -67,17 +120,21 @@ class IntentRouter:
             )
             resp = self.llm.invoke(
                 [
-                    {"role": "system", "content": (
-                        "你是客服意图分类器。输出 JSON：{\"intent\": \"chitchat|handoff|qa\", \"reason\": \"简短理由\"}。"
-                        "闲聊=寒暄/致谢；转人工=投诉/要求人工/情绪激烈；复杂问答=业务知识咨询。"
-                    )},
+                    {"role": "system", "content": prompt_loader.get_prompt("intent_classifier")},
                     {"role": "user", "content": f"历史：\n{history_text}\n\n当前问题：{query}"},
                 ]
             )
             data = json.loads((resp.content or "").strip().strip("`"))
             intent = str(data.get("intent", "qa")).lower()
+            reason = str(data.get("reason", ""))
             if intent in INTENT_LABELS:
-                return intent, str(data.get("reason", ""))
+                # 防御性兜底：历史回顾类或明确提问即使被模型判成 chitchat，也纠正为 qa
+                if intent == "chitchat" and (
+                    self.is_history_question(query)
+                    or (self.looks_like_question(query) and not self.is_pure_chitchat(query))
+                ):
+                    return "qa", f"{reason}（guard:explicit_question）"
+                return intent, reason
         except Exception:  # noqa: BLE001
             pass
         return "qa", "fallback"

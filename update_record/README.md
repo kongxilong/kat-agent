@@ -24,3 +24,4 @@
 | [0.1.0.18](0.1.0.18/UPDATE.md) | 2026-12-31 | 对齐 Claude 渐进式披露：System 仅放技能目录，技能正文/长期记忆改由 `load_skill`/`recall_memory` 工具按需加载并以 `<system-reminder>` 注入当前轮；消息顺序恢复 `system -> 历史 -> 最新 user` |
 | [0.1.0.19](0.1.0.19/UPDATE.md) | 2027-01-01 | Harness 图编排改 Command 路由并支持时光旅行；权限审批改 LangGraph interrupt + 检查点现场恢复；多工具合并一次统一审批 |
 | [0.1.0.20](0.1.0.20/UPDATE.md) | 2027-01-01 | 补齐权限审批使用文档：触发条件矩阵、interrupt 批量审批与恢复、程序化 API、事件排查 |
+| [0.1.0.21](0.1.0.21/UPDATE.md) | 2027-01-01 | CLI 补全增强（子命令/选项/取值/模糊容错、兼容 libedit）；全部 Prompt 抽取为可编辑 md 模板；新增 `agent_docs`/`list_tools`/`list_skills`/`agent_status` 自省工具；意图分类不再把明确追问判为闲聊 |

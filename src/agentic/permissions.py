@@ -72,10 +72,11 @@ class PermissionMode:
         }
 
 
-# 只读工具：查询、检索、自反思、按需加载技能/记忆；写操作：知识入库、创建工单
+# 只读工具：查询、检索、自反思、按需加载技能/记忆、Agent 自省（文档/工具/技能/模式）
 _READ_ONLY_TOOLS = [
     "knowledge_search", "crag_reflect", "query_order",
     "load_skill", "recall_memory",
+    "agent_docs", "list_tools", "list_skills", "agent_status",
 ]
 _WRITE_TOOLS = ["knowledge_ingest", "create_ticket"]
 

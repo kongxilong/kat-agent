@@ -114,3 +114,82 @@ def test_init_input_support_skips_when_not_tty(monkeypatch) -> None:
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
     agentic_cli._init_input_support()
     assert fake.binds == [] and fake.completer is None
+
+
+def _all(complete, text: str) -> list[str]:
+    out: list[str] = []
+    for i in range(20):
+        got = complete(text, i)
+        if got is None:
+            break
+        out.append(got)
+    return out
+
+
+def test_completer_fuzzy_matches_typo_prefix() -> None:
+    names = ["/permissions", "/help", "/search"]
+    specs = agentic_cli._completion_specs()
+
+    # /pre 不是 /permissions 的字面前缀（p-e-r-m），但属于一次相邻换位误差
+    fake = _FakeReadline("libedit readline", buf="/pre", beg=1, end=4)
+    complete = agentic_cli._build_completer(names, fake, specs)
+    assert complete("pre", 0) == "permissions "
+
+    fake_gnu = _FakeReadline("GNU readline", buf="/pre", beg=0, end=4)
+    complete_gnu = agentic_cli._build_completer(names, fake_gnu, specs)
+    assert complete_gnu("/pre", 0) == "/permissions "
+
+    # 完全不相关的输入不强行补全
+    fake_none = _FakeReadline("libedit readline", buf="/zzz", beg=1, end=4)
+    assert agentic_cli._build_completer(names, fake_none, specs)("zzz", 0) is None
+
+
+def test_completion_candidates_for_permissions_subcommands_and_modes() -> None:
+    names = ["/permissions", "/help"]
+    specs = agentic_cli._completion_specs()
+
+    cands, ctx = agentic_cli._completion_candidates("/permissions ", names, specs)
+    assert ctx == "arg"
+    assert {"mode", "allow", "ask", "deny", "remove", "reset", "test", "show"} <= set(cands)
+
+    cands, _ = agentic_cli._completion_candidates("/permissions mo", names, specs)
+    assert cands == ["mode"]
+
+    cands, _ = agentic_cli._completion_candidates("/permissions mode ", names, specs)
+    assert "default" in cands and "ask" in cands and "auto" in cands
+
+    cands, _ = agentic_cli._completion_candidates("/permissions mode au", names, specs)
+    assert cands == ["auto"]
+
+    # libedit 下完成子命令：替换当前词并补空格
+    fake = _FakeReadline("libedit readline", buf="/permissions mo", beg=13, end=15)
+    complete = agentic_cli._build_completer(names, fake, specs)
+    assert complete("mo", 0) == "mode "
+
+
+def test_completion_candidates_for_options_and_choice_values() -> None:
+    names = ["/search", "/logs", "/permissions"]
+    specs = agentic_cli._completion_specs()
+
+    cands, ctx = agentic_cli._completion_candidates("/search --mo", names, specs)
+    assert ctx == "arg" and "--mode" in cands
+    cands, _ = agentic_cli._completion_candidates("/search --perm", names, specs)
+    assert "--permission-mode" in cands
+
+    cands, _ = agentic_cli._completion_candidates("/search --mode ", names, specs)
+    assert {"hybrid", "fts", "vector"} <= set(cands)
+    cands, _ = agentic_cli._completion_candidates("/search --mode h", names, specs)
+    assert cands == ["hybrid"]
+
+    cands, _ = agentic_cli._completion_candidates("/logs --name perm", names, specs)
+    assert "permission_request" in cands and "permission_approval" in cands
+
+    cands, _ = agentic_cli._completion_candidates("/search ", names, specs)
+    assert "--mode" in cands and "--json" in cands
+
+
+def test_completion_candidates_do_not_complete_normal_queries() -> None:
+    names = ["/permissions", "/help"]
+    specs = agentic_cli._completion_specs()
+    assert agentic_cli._completion_candidates("年假怎么申请", names, specs) == ([], "root")
+    assert agentic_cli._completion_candidates("/help arg", names, specs) == ([], "arg")

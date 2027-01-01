@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
+from ..prompts import prompt_loader
+
 LOAD_SKILL_TOOL = "load_skill"
 RECALL_MEMORY_TOOL = "recall_memory"
 HARNESS_TOOL_NAMES: tuple[str, ...] = (LOAD_SKILL_TOOL, RECALL_MEMORY_TOOL)
@@ -91,31 +93,21 @@ def harness_tool_schemas(
 
 def build_skill_catalog(skills: Iterable[Any]) -> str:
     """把技能元数据（name + description）渲染为 System Prompt 目录块。"""
-    lines: list[str] = [
-        "# 可用技能（Skills）",
-        "以下技能可按需使用：判断当前任务需要某个技能时，先调用 `load_skill` 工具加载其完整说明，再严格按说明执行。",
-        "",
-    ]
-    count = 0
+    items: list[str] = []
     for s in skills:
         name = str(getattr(s, "name", "") or "").strip()
         if not name:
             continue
         desc = " ".join(str(getattr(s, "description", "") or "").split())
-        lines.append(f"- {name}: {desc}" if desc else f"- {name}")
-        count += 1
-    if count == 0:
+        items.append(f"- {name}: {desc}" if desc else f"- {name}")
+    if not items:
         return ""
-    return "\n".join(lines)
+    return prompt_loader.get_prompt("skill_catalog", items="\n".join(items))
 
 
 def build_memory_hint() -> str:
     """长期记忆按需检索的 System Prompt 说明块。"""
-    return (
-        "# 长期记忆\n"
-        "如需回忆用户的长期偏好或历史信息，可调用 `recall_memory` 工具按当前问题检索；"
-        "只使用与当前请求相关的内容，无关记忆请忽略。"
-    )
+    return prompt_loader.get_prompt("memory_hint")
 
 
 def format_skill_block(skill: Any) -> str:

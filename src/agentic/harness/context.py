@@ -28,6 +28,7 @@ from ..config import AgenticConfig
 from ..io_log import io_context
 from ..llm import ChatModel, create_chat_model
 from ..observability import emit
+from ..prompts import prompt_loader
 from .disclosure import is_system_reminder_text
 
 logger = logging.getLogger(__name__)
@@ -173,7 +174,7 @@ class ContextManager:
         prompt = [
             {
                 "role": "system",
-                "content": "请将对话历史压缩为简洁摘要，保留关键事实、用户意图与工具结论，不超过 500 字。",
+                "content": prompt_loader.get_prompt("history_summarizer"),
             },
             {"role": "user", "content": raw},
         ]

@@ -5,6 +5,15 @@
 交互终端内所有命令以 `/cmd` 形式提供，参数与下列同名子命令一致；以下为脚本化 / 自动化调用方式。
 交互终端支持 `/cmd` 的 Tab 补全、`↑/↓` 历史与退格编辑，并兼容 macOS 自带的 libedit 与 GNU readline。
 
+Tab 补全覆盖四类内容，均支持轻度拼写容错（Damerau-Levenshtein 距离 ≤ 1，如 `/pre` 可补全为 `/permissions`、`/logs --name perm` 可补全为 `permission_request`）：
+
+- 根命令：`/help`、`/permissions`、`/search`、`/traces` 等；
+- 子命令参数：`/permissions mode`、`/permissions allow`、`/permissions reset` 等；
+- 子命令选项：`/search --mode`、`/search --permission-mode`、`/logs --name` 等（从 `argparse` 解析器自动提取）；
+- 选项取值：`--permission-mode` / `/permissions mode` 的模式名（`default / ask / auto / plan / deny`）、`--mode` 的检索模式（`hybrid / dense / sparse`）、`--name` 的事件名等。
+
+当补全候选有多个时会列出候选项并保留当前输入，唯一命中时自动补全并在必要时追加空格；普通自然语言提问不会触发命令补全。
+
 ```bash
 # 初始化 SQLite 数据库（主库 + 追踪库，幂等；--reset 会清空重建）
 .venv/bin/python scripts/init_db.py

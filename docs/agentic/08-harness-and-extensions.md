@@ -41,6 +41,28 @@ with LocalStore(cfg.db_path) as store:
 
 `@registry.tool` 自动从类型注解推断 JSON Schema 并做参数校验；调用失败时指数退避重试（默认 3 次，退避基数 0.5s），每次写 `tool_audit` 表。也可用 `registry.register(...)` 显式传 `parameters`；远端 MCP 工具由 `AGENTIC.mcp` 配置自动接入（以 `mcp_<tool_name>` 注册、调用前剥离前缀），详见 [09 · MCP Server、配置与 Runtime 接入](09-mcp.md)。
 
+## Agent 自省工具（了解自己）
+
+`register_self_tools()`（`src/agentic/harness/self_tools.py`）会注册 4 个只读工具；`AgentRuntime` 在 `tool_names is None`（未显式限定工具集）时会自动把它们附加给模型，无需手工注册，且权限层归入只读自动放行：
+
+| 工具 | 用途 | 参数 |
+|---|---|---|
+| `agent_docs` | 回答「这个 agent 怎么用/如何配置/有哪些命令」：读取工程内 `README.md`、`README_EN.md` 与 `docs/**/*.md`（按路径白名单访问，防路径穿越） | `query`（关键词检索，中文 bigram + 英文词，返回 top3 片段）或 `path`（指定文档，如 `docs/agentic/06-permissions.md`）、`max_chars`（200-8000） |
+| `list_tools` | 回答「现在有哪些工具可用」：运行时读取 `registry` 当前注册的全部工具，返回 `name / description / keywords / kind(local/mcp) / args / permission` | — |
+| `list_skills` | 回答「支持哪些技能」：从 `skills_provider` 读取当前技能目录（`name / description / keywords / tools / content_chars`），并提示用 `load_skill` 加载正文 | — |
+| `agent_status` | 回答「现在是什么模式 / 模式怎么配置」：返回 `permissions.summary()`（当前模式、是否启用、审批通道、自定义规则、会话放行表、可选模式）、`how_to_configure` 配置方式以及运行时参数（模型、流式、max_steps、技能数、工具数、记忆参数等） | — |
+
+文档根目录解析顺序：`KAT_AGENTIC_DOCS_DIR` → 包路径向上回溯找到含 `docs/` 或 `README.md` 的目录 → 当前工作目录；`register_self_tools(registry, cfg, skills_provider=..., permissions=..., docs_root=...)` 也可显式传入。
+
+## Prompt 模板目录
+
+所有提示词统一放在 `src/agentic/prompts/templates/*.md`，用 Jinja2 渲染（`src/agentic/prompts/loader.py`）：
+
+- `prompt_loader.get_prompt("intent_classifier")`：按模板名读取并渲染 `.md`，修改文件后下次调用即生效（无需改代码）；缺文件抛 `FileNotFoundError`，避免静默使用过期内联文案；
+- 支持变量（如 `system_customer_service` 的 `summary`、`skill_catalog` 的 `items`、`disclosure_skill_notice` 的 `name / block`）；
+- 设置环境变量 `KAT_AGENTIC_PROMPTS_DIR` 可整体覆盖模板目录，便于定制/灰度；
+- 模板清单与约定见 `src/agentic/prompts/templates/README.md`，包含 `system_assistant`、`system_customer_service`、`intent_classifier`、`query_rewriter`、`history_summarizer`、`crag_*`、`hyde_question`、`skill_catalog`、`memory_hint`、`disclosure_*` 等。
+
 ## 通用用途（非客服）
 
 不使用 `AgenticPipeline`，直接用 `AgentRuntime` + 自己的 skills/tools 即可；`AgentRuntime` 不依赖意图路由、知识库或记忆表，是纯通用 LangGraph ReAct 引擎。

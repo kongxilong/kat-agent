@@ -1143,8 +1143,154 @@ def _is_libedit(readline_module: Any) -> bool:
     return "libedit" in doc or "editline" in doc
 
 
-def _build_completer(names: list[str], readline_module: Any) -> Callable[[str, int], str | None]:
+_COMPLETION_SPECS_CACHE: dict[str, Any] | None = None
+_PERMISSION_SUBCOMMANDS = ("show", "list", "mode", "allow", "ask", "deny", "remove", "reset", "test")
+_PERMISSION_MODES = ("default", "auto", "plan", "ask", "deny")
+_LOG_EVENT_NAMES = (
+    "query_received", "route_decision", "cache_hit", "memory_context",
+    "agent_input", "llm_decision", "llm_call", "tool_batch_start", "tool_batch_end",
+    "permission_request", "permission_approval", "permission_allowed", "permission_denied",
+    "approval_resume", "answer_final", "run_end", "llm_error", "interrupt_detected",
+)
+
+
+def _argparse_completion_specs() -> dict[str, dict[str, Any]]:
+    """从 argparse 自动提取每个子命令的选项与可选值，保证补全与参数定义同步。"""
+    specs: dict[str, dict[str, Any]] = {}
+    try:
+        parser = _build_parser()
+    except Exception:  # noqa: BLE001 - 解析器异常不应阻塞终端补全
+        return specs
+    for action in getattr(parser, "_actions", []):
+        if not isinstance(action, argparse._SubParsersAction):
+            continue
+        for name, sub in action.choices.items():
+            options: list[str] = []
+            choices: dict[str, list[str]] = {}
+            for a in getattr(sub, "_actions", []):
+                opts = list(getattr(a, "option_strings", []) or [])
+                if not opts:
+                    continue
+                options.extend(opts)
+                values = getattr(a, "choices", None)
+                if values:
+                    for opt in opts:
+                        choices[opt] = [str(v) for v in values]
+            specs[f"/{name}"] = {
+                "options": sorted(set(options)),
+                "choices": choices,
+            }
+    return specs
+
+
+def _completion_specs() -> dict[str, dict[str, Any]]:
+    """返回交互命令补全规格（带缓存）：命令选项 / 可选值 / /permissions 子命令。"""
+    global _COMPLETION_SPECS_CACHE
+    if _COMPLETION_SPECS_CACHE is not None:
+        return _COMPLETION_SPECS_CACHE
+    specs = _argparse_completion_specs()
+    # 所有命令的 --permission-mode 都补全模式名
+    for spec in specs.values():
+        choices = spec.setdefault("choices", {})
+        choices.setdefault("--permission-mode", list(_PERMISSION_MODES))
+    perm = specs.setdefault("/permissions", {"options": [], "choices": {}})
+    perm["subcommands"] = list(_PERMISSION_SUBCOMMANDS)
+    perm["choices"]["mode"] = list(_PERMISSION_MODES)
+    logs = specs.get("/logs")
+    if logs is not None:
+        logs.setdefault("choices", {})["--name"] = list(_LOG_EVENT_NAMES)
+    _COMPLETION_SPECS_CACHE = specs
+    return specs
+
+
+def _damerau_le1(a: str, b: str) -> bool:
+    """判断等长字符串是否相差一次替换或一次相邻换位（容错补全用）。"""
+    if a == b:
+        return True
+    if len(a) != len(b):
+        return False
+    diffs = [i for i in range(len(a)) if a[i] != b[i]]
+    if len(diffs) == 1:
+        return True
+    if len(diffs) == 2 and diffs[1] == diffs[0] + 1:
+        i, j = diffs
+        return a[i] == b[j] and a[j] == b[i]
+    return False
+
+
+def _fuzzy_command_matches(word: str, names: list[str]) -> list[str]:
+    """无精确前缀命中时，按首段一次输入误差匹配命令（如 /pre -> /permissions）。"""
+    if len(word) < 4 or not word.startswith("/"):
+        return []
+    out: list[str] = []
+    for cand in names:
+        if len(cand) < len(word):
+            continue
+        if _damerau_le1(word.lower(), cand[: len(word)].lower()):
+            out.append(cand)
+    return sorted(out)
+
+
+def _completion_candidates(
+    line: str,
+    names: list[str],
+    specs: dict[str, dict[str, Any]],
+) -> tuple[list[str], str]:
+    """按当前行内容给出候选；返回 ``(candidates, context)``，context 为 root/arg。
+
+    ``line`` 为光标前的完整输入（如 ``"/per"``、``"/permissions mo"``、``"/permissions "``）。
+    """
+    if not line.startswith("/"):
+        return [], "root"
+    if " " not in line:
+        typed = line.strip()
+        matches = [n for n in names if n.startswith(typed)]
+        if not matches:
+            matches = _fuzzy_command_matches(typed, names)
+        return matches, "root"
+    trailing_space = line.endswith(" ")
+    stripped = line.rstrip()
+    tokens = stripped.split()
+    if not tokens:
+        return [], "arg"
+    cmd = tokens[0].lower()
+    spec = specs.get(cmd)
+    if spec is None:
+        return [], "arg"
+    args = tokens[1:]
+    if trailing_space:
+        cur = ""
+        entered = list(args)
+    else:
+        cur = tokens[-1] if len(tokens) > 1 else ""
+        entered = list(args[:-1]) if args else []
+    prev = entered[-1] if entered else ""
+    choices = spec.get("choices") or {}
+    if prev and prev in choices and not cur.startswith("-"):
+        return [c for c in choices[prev] if c.startswith(cur)], "arg"
+    if cmd == "/permissions":
+        subs = spec.get("subcommands") or []
+        if not entered:
+            return [s for s in subs if s.startswith(cur)], "arg"
+        return [], "arg"
+    options = spec.get("options") or []
+    if cur == "" or cur.startswith("-"):
+        cands = [o for o in options if o.startswith(cur)]
+        if cur == "" and not entered:
+            subs = spec.get("subcommands") or []
+            if subs:
+                cands = list(dict.fromkeys(list(subs) + cands))
+        return cands, "arg"
+    return [], "arg"
+
+
+def _build_completer(
+    names: list[str],
+    readline_module: Any,
+    specs: dict[str, dict[str, Any]] | None = None,
+) -> Callable[[str, int], str | None]:
     """构造 ``/cmd`` 补全器，同时兼容 GNU readline 与 libedit 的 ``text`` / 光标下标差异。"""
+    completion_specs = specs if specs is not None else _completion_specs()
 
     def complete(text: str, state: int) -> str | None:
         # libedit 把 "/" 当作分词符，补全词只会是 "he" 而不是 "/he"，
@@ -1160,14 +1306,14 @@ def _build_completer(names: list[str], readline_module: Any) -> Callable[[str, i
         head = buf[:beg]
         word = buf[beg:end] or text
         prefix = head + word
-        # 只补全行首命令本身；命令参数（已出现空格）不做补全，避免误触发
-        if not prefix.startswith("/") or " " in prefix:
-            return None
-        matches = [n for n in names if n.startswith(prefix)]
+        matches, context = _completion_candidates(prefix, names, completion_specs)
         if state >= len(matches):
             return None
-        # readline 只用返回值替换 [beg, end)，需去掉 beg 之前已经输入过的部分
-        return matches[state][len(head):] + " "
+        cand = matches[state]
+        if context == "root" and cand.startswith(head):
+            # readline 只用返回值替换 [beg, end)，需去掉 beg 之前已经输入过的部分
+            return cand[len(head):] + " "
+        return cand + " "
 
     return complete
 
@@ -1189,7 +1335,7 @@ def _init_input_support() -> None:
             "/config", "/permissions", "/model", "/stat", "/traces", "/chat", "/repl",
         })
 
-        readline.set_completer(_build_completer(names, readline))
+        readline.set_completer(_build_completer(names, readline, _completion_specs()))
         if _is_libedit(readline):
             # libedit 不认 GNU readline 的 "tab: complete"：解析失败后 Tab 未被绑定，
             # 按键会作为字面字符 \t 插入行内，退格时先删掉这个看不见的 Tab，

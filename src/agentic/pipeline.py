@@ -21,6 +21,7 @@ from typing import Any
 from .config import AgenticConfig
 from .db_log import configure_db_query_log
 from .harness import AgentRuntime, Skill, ToolRegistry, load_skills, render_transcript
+from .harness.self_tools import register_self_tools
 from .knowledge import (
     CRAGReflector,
     HybridRetriever,
@@ -30,6 +31,7 @@ from .knowledge import (
 from .llm import ChatModel, create_chat_model
 from .memory import MemoryManager
 from .permissions import ApprovalHandler, PermissionManager
+from .prompts import prompt_loader
 from .observability import (
     EventReporter,
     configure_logging,
@@ -100,9 +102,16 @@ class AgenticPipeline:
         register_knowledge_tools(
             self.registry, ingestor=self.ingestor, retriever=self.retriever, crag=self.crag
         )
+        self.permissions = PermissionManager(self.cfg.permissions)
         if extra_tools:
             self._register_default_tools()
-        self.permissions = PermissionManager(self.cfg.permissions)
+        # Agent 自省工具：使用文档 / 可用 tools / 可用 skills / 当前模式与配置
+        register_self_tools(
+            self.registry,
+            self.cfg,
+            skills_provider=lambda: self.skills,
+            permissions=self.permissions,
+        )
         self.runtime = AgentRuntime(
             self.cfg, self.registry, self.llm, self.skills, permissions=self.permissions
         )
@@ -310,10 +319,8 @@ class AgenticPipeline:
                     memory_recall=_recall_memory,
                     reporter=rep,
                     on_token=on_token,
-                    base_prompt=(
-                        "你是企业内部知识答疑与智能客服助手。优先依据知识库与已注册工具作答，"
-                        "回答简洁、有依据；无法确认时说明并可建议转人工。"
-                        + (f"\n[历史摘要] {ctx['summary']}" if ctx["summary"] else "")
+                    base_prompt=prompt_loader.get_prompt(
+                        "system_customer_service", summary=ctx["summary"]
                     ),
                 )
                 answer = run.answer
