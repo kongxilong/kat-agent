@@ -14,10 +14,11 @@ warnings.filterwarnings(
     "ignore", message=r"invalid escape sequence", category=SyntaxWarning
 )
 
+from ..paths import resolve_kat_path
 from .benchmark import evaluate_mode, load_beir, run_beir_benchmark
 from .store import HybridStore
 
-DEFAULT_DB = Path("data/retrieval.sqlite")
+DEFAULT_DB = Path(resolve_kat_path(None, "db/retrieval.sqlite"))
 SAMPLE_DIR = Path(__file__).resolve().parents[3] / "example" / "retrieval"
 
 

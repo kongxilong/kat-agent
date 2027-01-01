@@ -12,7 +12,7 @@
 
 本地查看方式：
 - CLI：``traces`` / ``/traces`` 查看 Run 树，``traces --serve`` 启动本地 Web UI；
-- 数据文件默认 ``data/logs/langsmith_traces.sqlite``，可直接用 sqlite3 查询或导出 JSON。
+- 数据文件默认 ``~/.kat/logs/langsmith_traces.sqlite``，可直接用 sqlite3 查询或导出 JSON。
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import BaseMessage
 
 from .db_log import wrap_sqlite_connection
+from .paths import resolve_kat_path
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,9 @@ class LangSmithConfig:
     endpoint: str = "http://localhost:1984"  # 自托管 LangSmith 本地地址，绝不默认指向云端
     api_key: str = ""
     project: str = "kat-agentic"
-    db_path: str = "data/logs/langsmith_traces.sqlite"
+    db_path: str = field(
+        default_factory=lambda: resolve_kat_path(None, "logs/langsmith_traces.sqlite")
+    )
     tags: list[str] = field(default_factory=list)
     max_payload_chars: int = 6000
     allow_cloud: bool = False  # 默认禁止上传云端；显式开启才允许外部端点
@@ -86,8 +89,10 @@ class LangSmithConfig:
             api_key=str(env.get("KAT_AGENTIC_LANGSMITH_API_KEY") or data.get("api_key") or ""),
             project=str(env.get("KAT_AGENTIC_LANGSMITH_PROJECT") or data.get("project")
                         or "kat-agentic"),
-            db_path=str(env.get("KAT_AGENTIC_LANGSMITH_DB_PATH") or data.get("db_path")
-                        or "data/logs/langsmith_traces.sqlite"),
+            db_path=resolve_kat_path(
+                env.get("KAT_AGENTIC_LANGSMITH_DB_PATH") or data.get("db_path"),
+                "logs/langsmith_traces.sqlite",
+            ),
             tags=tags,
             max_payload_chars=int(env.get("KAT_AGENTIC_LANGSMITH_MAX_PAYLOAD_CHARS")
                                   or data.get("max_payload_chars") or 6000),

@@ -24,6 +24,7 @@ import numpy as np
 import sqlite_vec
 
 from ..db_log import wrap_sqlite_connection
+from ..paths import resolve_kat_path
 from ..thread_safe import LockedMethodsMixin
 from .chunker import Chunk, chunk_text
 from .embedder import DEFAULT_DIM, LocalEmbedder
@@ -117,7 +118,7 @@ class HybridStore(LockedMethodsMixin):
             self.db_path = Path(str(db_path)) if db_path else Path(":memory:")
             self._owns_conn = False
         else:
-            self.db_path = Path(db_path or "data/retrieval.sqlite")
+            self.db_path = Path(resolve_kat_path(db_path, "db/retrieval.sqlite"))
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
             self.conn.row_factory = sqlite3.Row

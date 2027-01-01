@@ -56,15 +56,26 @@ TOOL_ANALYZE_MODEL:
   # max_retries: 3 # Maximum number of retries for summary LLM calls
   # timeout: 180
 # Kat Agentic RAG 配置（可选；不填使用内置默认值）
+# 默认用户配置根目录为 ~/.kat（可用环境变量 KAT_HOME 覆盖）：
+#   ~/.kat/conf.yaml  用户配置（本文件复制到此处即可全局生效）
+#   ~/.kat/db/        主库 agentic.sqlite / 独立检索库 retrieval.sqlite
+#   ~/.kat/skills/    用户技能目录
+#   ~/.kat/logs/      运行日志、agent_io.jsonl、agent_db.jsonl 与本地追踪库
+# 配置文件里的相对路径均相对 ~/.kat 解析；历史 data/... 路径会自动映射到 ~/.kat。
 AGENTIC:
-  db_path: data/agentic.sqlite
-  skills_dir: example/agentic/skills
+  db_path: ~/.kat/db/agentic.sqlite
+  skills_dir: ~/.kat/skills
+  # 工作目录 KAT.md 项目指令（对齐 Claude Code 的 CLAUDE.md）：
+  # 以 <system-reminder> 作为 system prompt 之后、所有历史之前的第一条 user 消息注入；
+  # 同时加载 ~/.kat/KAT.md（用户级）与 <cwd>/KAT.md（项目级，后者优先）
+  kat_md_enabled: true
+  # kat_md_path: ~/.kat/KAT.md   # 显式指定单个 KAT.md 时覆盖默认发现
   # 运行日志：文本滚动日志 + JSONL 事件流；默认每个 session 一个目录
-  # （data/logs/<session_id>/agentic.log, agentic_events.jsonl）
+  # （~/.kat/logs/<session_id>/agentic.log, agentic_events.jsonl）
   # 每条事件带 session_id / conversation_id / request_id / run_id，可用 CLI logs 按层级过滤
   log_enabled: true
-  log_dir: data/logs
-  log_per_session: true    # 关闭后写回扁平目录 data/logs/
+  log_dir: ~/.kat/logs
+  log_per_session: true    # 关闭后写回扁平目录 ~/.kat/logs/
   log_level: INFO
   log_json: false
   log_console: false
@@ -93,7 +104,7 @@ AGENTIC:
     mode: local
     endpoint: http://localhost:1984   # 自托管 LangSmith 地址；非本地/内网端点会被拒绝
     project: kat-agentic
-    db_path: data/logs/langsmith_traces.sqlite
+    db_path: ~/.kat/logs/langsmith_traces.sqlite
     tags: []
     allow_cloud: false                # 默认禁止上传云端
   # 配置真实 OpenAI 兼容模型后，evaluate --quality ragas 会启用 RAGAS LLM 评判

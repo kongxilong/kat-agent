@@ -33,6 +33,7 @@ import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Annotated, Any, Callable, Iterable, TypedDict
 
 from langchain_core.messages import (
@@ -52,6 +53,7 @@ from langgraph.prebuilt.tool_node import get_config_list
 from langgraph.types import Command, interrupt
 
 from ..config import AgenticConfig, LLMConfig
+from ..project_context import build_kat_md_reminder
 from ..prompts import prompt_loader
 from ..llm import (
     ChatModel,
@@ -315,8 +317,11 @@ class AgentRuntime:
         interrupt: InterruptController | None = None,
         permissions: PermissionManager | PermissionConfig | None = None,
         mcp_manager: Any = None,
+        cwd: str | Path | None = None,
     ):
         self.cfg = cfg or AgenticConfig.load()
+        # 工作目录（None 表示每次运行动态取 Path.cwd()），用于读取 KAT.md
+        self.cwd: Path | None = Path(cwd).expanduser().resolve() if cwd else None
         if self.cfg.log_enabled:
             configure_logging(self.cfg)
         self.registry = registry or ToolRegistry(self.cfg)
@@ -478,9 +483,13 @@ class AgentRuntime:
         base_prompt: str = "",
         memory_available: bool = False,
     ) -> list[dict[str, Any]]:
-        """组装模型入参：消息顺序固定为 ``system -> 历史消息 -> 最新 user``。
+        """组装模型入参：消息顺序固定为
+        ``system -> KAT.md 项目指令（system-reminder user） -> 历史消息 -> 最新 user``。
 
         - System Prompt 携带角色约束与技能目录（name + description），保持稳定；
+        - 工作目录 ``KAT.md``（及 ``~/.kat/KAT.md``）对齐 Claude Code 的
+          ``prependUserContext``：以 ``<system-reminder>`` 包裹，作为 system prompt
+          之后、所有历史之前的第一条 user 消息注入，不写入 system prompt；
         - 历史消息保持真实 user/assistant 交替，不再插入伪造的上下文 user 轮次；
         - 仅当调用方显式传入预召回 ``memories`` 时，用 ``<system-reminder>`` 包裹
           ``<user_memory>`` 追加到最新 user 消息的 ``用户最新query`` 之前；
@@ -496,6 +505,14 @@ class AgentRuntime:
                 ),
             }
         ]
+        if self.cfg.kat_md_enabled:
+            kat_md = build_kat_md_reminder(
+                cwd=self.cwd,
+                explicit_path=self.cfg.kat_md_path or None,
+            )
+            if kat_md:
+                # 与 Claude Code 一致：插入在 system prompt 之后、全部历史之前
+                messages.append({"role": "user", "content": kat_md})
         hist = [
             {"role": h.get("role", "user"), "content": h.get("content", "")}
             for h in list(history or [])[-10:]

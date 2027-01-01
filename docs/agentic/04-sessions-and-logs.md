@@ -29,9 +29,9 @@
 默认 `AGENTIC.log_per_session: true`，每个 session 的日志单独存放在 `<log_dir>/<session_id>/agentic.log` 与 `agentic_events.jsonl`（目录名自动做安全净化，避免路径穿越）。启动终端或 `/new`、`/session <id>`、`/switch <id>` 切换会话时，全局日志器同步切到该会话目录，后续提问的事件只写入对应目录。
 
 ```bash
-find data/logs -maxdepth 2 -type f | sort
-# data/logs/sess_customer_01/agentic.log
-# data/logs/sess_customer_01/agentic_events.jsonl
+find ~/.kat/logs -maxdepth 2 -type f | sort
+# ~/.kat/logs/sess_customer_01/agentic.log
+# ~/.kat/logs/sess_customer_01/agentic_events.jsonl
 
 .venv/bin/python -m src.agentic.cli logs --session-id sess_customer_01 --json
 .venv/bin/python -m src.agentic.cli logs --all --limit 30
@@ -80,7 +80,7 @@ find data/logs -maxdepth 2 -type f | sort
 
 `observability.py` 通过 ContextVar 传递 `EventReporter`，在 query 接收、意图路由、语义缓存、记忆加载、LLM 执行/失败/fallback、工具批次与单次调用（含重试/超时）、token 窗口压缩（工具预览/轮次截断/历史摘要）、检索、CRAG 自反思、中断与最终结果等关键位置统一发射事件。
 
-- 文本日志 `data/logs/<session_id>/agentic.log` 与结构化事件 `data/logs/<session_id>/agentic_events.jsonl`（每行带 `session_id/conversation_id/request_id/run_id/step/ts/data`）。
+- 文本日志 `~/.kat/logs/<session_id>/agentic.log` 与结构化事件 `~/.kat/logs/<session_id>/agentic_events.jsonl`（每行带 `session_id/conversation_id/request_id/run_id/step/ts/data`）。
 - **所有日志行均显式带 `session_id=`**（结构化事件同时写入顶层字段与 `data`，运行期的 stdlib / 第三方库 warning 也通过桥接处理器写入当前会话日志并带 `session_id`）；`EventReporter` / `make_reporter` 未传 `session_id` 时自动生成，不会出现空值。
 - `log_*` 配置项与 `--log-level / --log-dir / --log-json / --log-console / --no-log / --no-log-per-session` 控制输出；`logs` 子命令（交互终端内 `/logs`，默认按当前 `session_id` 过滤，`--all` 汇总所有会话）支持按 `--session-id / --conversation-id / --request-id / --run-id / --name` 过滤。
 

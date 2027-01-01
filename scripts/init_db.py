@@ -5,9 +5,9 @@
 
 工程运行时各 Store 首次构造也会自动建表；本脚本用于首次拉取代码后一次性显式建好：
 
-- 主库 ``AGENTIC.db_path``（默认 ``data/agentic.sqlite``）：
+- 主库 ``AGENTIC.db_path``（默认 ``~/.kat/db/agentic.sqlite``）：
   业务表 + Redis mock 缓存表 + 检索底座表（documents/chunks/FTS5/sqlite-vec）。
-- 本地追踪库 ``AGENTIC.langsmith.db_path``（默认 ``data/logs/langsmith_traces.sqlite``）：``runs`` 表。
+- 本地追踪库 ``AGENTIC.langsmith.db_path``（默认 ``~/.kat/logs/langsmith_traces.sqlite``）：``runs`` 表。
 
 脚本幂等，可重复执行；``--reset`` 会先删除已有库文件（含 -wal/-shm）再重建，**会清空数据**。
 
@@ -15,8 +15,8 @@
 
     .venv/bin/python scripts/init_db.py
     .venv/bin/python scripts/init_db.py --json
-    .venv/bin/python scripts/init_db.py --db-path data/demo.sqlite --dim 512
-    .venv/bin/python scripts/init_db.py --retrieval-db data/retrieval.sqlite
+    .venv/bin/python scripts/init_db.py --db-path ~/.kat/db/demo.sqlite --dim 512
+    .venv/bin/python scripts/init_db.py --retrieval-db ~/.kat/db/retrieval.sqlite
     .venv/bin/python scripts/init_db.py --reset
 """
 
@@ -40,7 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="init_db.py",
         description="初始化 Kat Agentic 的 SQLite 数据库（幂等；--reset 清空重建）",
     )
-    p.add_argument("--conf", default=None, help="conf.yaml 路径（默认项目根目录 conf.yaml）")
+    p.add_argument("--conf", default=None, help="配置文件路径（默认 ~/.kat/conf.yaml）")
     p.add_argument("--db-path", default=None, help="覆盖主库路径（默认 AGENTIC.db_path）")
     p.add_argument("--dim", type=int, default=None, help="向量维度（默认 AGENTIC.embed_dim=512）")
     p.add_argument("--trace-db", default=None, help="覆盖 LangSmith 追踪库路径（默认 AGENTIC.langsmith.db_path）")

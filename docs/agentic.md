@@ -8,15 +8,37 @@
 
 ```bash
 uv sync                                    # 或 pip install -e .（含 fastembed/sqlite-vec/jieba）
-cp conf.yaml.example conf.yaml             # 可选，按需填 LLM 与权限配置
+mkdir -p ~/.kat && cp conf.yaml.example ~/.kat/conf.yaml   # 可选，按需填 LLM 与权限配置
 .venv/bin/python scripts/init_db.py        # 可选：显式初始化 SQLite 库（不执行也会在首次使用时自动建库）
 .venv/bin/python -m src.agentic.cli        # 不带子命令直接进入交互终端
 ```
 
 首次提问会下载本地 embedding 模型（`BAAI/bge-small-zh-v1.5`）并缓存，之后离线可用。
 数据库无需手工建表：运行时各 Store 会按配置路径自动建库；也可用 `scripts/init_db.py`（或
-`init-db` 子命令、交互 `/init-db`）提前初始化 `data/agentic.sqlite` 与 `data/logs/langsmith_traces.sqlite`，
+`init-db` 子命令、交互 `/init-db`）提前初始化 `~/.kat/db/agentic.sqlite` 与 `~/.kat/logs/langsmith_traces.sqlite`，
 详见 [02 · 存储底座与表结构](agentic/02-storage-schema.md)。
+
+### 用户配置根目录 `~/.kat` 与 `KAT.md`
+
+默认配置根目录为 `~/.kat`（可用环境变量 `KAT_HOME` 覆盖），工程启动时按以下顺序解析配置：
+
+1. 显式 `--conf` 参数；
+2. `KAT_AGENTIC_CONF` 环境变量；
+3. `~/.kat/conf.yaml`（用户配置，优先）；
+4. 工程根 `conf.yaml`（兼容旧用法）。
+
+目录布局与路径解析规则：
+
+| 路径 | 默认位置 | 说明 |
+| --- | --- | --- |
+| `db_path` | `~/.kat/db/agentic.sqlite` | 主库（知识库 / 记忆 / 缓存 / 审计） |
+| `skills_dir` | `~/.kat/skills` | 用户技能目录 |
+| `log_dir` | `~/.kat/logs` | 运行日志、`agent_io.jsonl`、`agent_db.jsonl`、`usage.jsonl` |
+| `langsmith.db_path` | `~/.kat/logs/langsmith_traces.sqlite` | 本地 Run 追踪库 |
+
+配置文件与 `KAT_AGENTIC_*` 环境变量中的相对路径统一相对 `~/.kat` 解析；历史 `data/agentic.sqlite`、`data/logs`、`data/skills`、`example/agentic/skills` 写法会自动映射到上表对应目录；显式绝对路径原样使用。
+
+**工作目录 `KAT.md`（对齐 Claude Code 的 `CLAUDE.md`）**：启动时自动读取 `~/.kat/KAT.md`（用户级）与当前工作目录下的 `KAT.md`（项目级，从宽到窄加载，后者优先），以 `<system-reminder>` 包裹，作为 **system prompt 之后、所有对话历史之前的第一条 user 消息**注入，不修改 system prompt，并在上下文压缩时作为稳定前缀保留（与 Claude Code `prependUserContext` 一致）。可用 `AGENTIC.kat_md_enabled: false` 关闭，或用 `AGENTIC.kat_md_path` 指定单个文件。
 
 **启动时选择会话**：若本地已有历史会话，按「真实交互优先 + 时间倒序」分组展示「最近 3 次会话（上次对话优先）」与「其他最近 7 次会话」；直接回车即续接上次会话（第 1 条），输入 `n` 新建，或输入序号 / `session_id` / `conversation_id` 选择任意一条。
 
@@ -73,7 +95,7 @@ cp conf.yaml.example conf.yaml             # 可选，按需填 LLM 与权限配
 
 ## 3. 配置模型与备用模型
 
-在 `conf.yaml` 中设置（或用 `KAT_AGENTIC_*` 环境变量覆盖），不配置时使用离线 `MockChatModel`：
+在 `~/.kat/conf.yaml`（或工程 `conf.yaml`）中设置（或用 `KAT_AGENTIC_*` 环境变量覆盖），不配置时使用离线 `MockChatModel`：
 
 ```yaml
 AGENTIC:

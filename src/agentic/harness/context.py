@@ -5,8 +5,8 @@
 压缩优先级（均可通过 AGENTIC 配置）：
 1. 中间/较早对话历史中的 tool 输出采用「预览」截断，仅保留前 N 字符；
 2. 超出最近 N 轮的历史对话直接截断；
-3. 若组装后仍超出模型 token 窗口，对较早 M 轮历史做摘要，
-   最终 prompt 结构为：system_prompt + skills + tools + 历史摘要 + 最近 N 轮对话。
+   3. 若组装后仍超出模型 token 窗口，对较早 M 轮历史做摘要，
+   最终消息结构为：system_prompt + KAT.md 项目指令（稳定前缀） + 历史摘要 + 最近 N 轮对话。
 """
 
 from __future__ import annotations
@@ -81,16 +81,20 @@ class ContextResult:
 
 
 def _split_turns(messages: list[BaseMessage]) -> tuple[list[BaseMessage], list[list[BaseMessage]]]:
-    """拆分固定前缀（system 等）与按 HumanMessage 划分的对话轮次。
+    """拆分固定前缀（system、KAT.md 项目指令等）与按 HumanMessage 划分的对话轮次。
 
-    以 ``<system-reminder>`` 开头的 HumanMessage 是 harness 在 ReAct 过程中注入的
-    按需上下文（技能全文 / 召回记忆），属于当前轮次的延续，不另起一轮。
+    以 ``<system-reminder>`` 开头的 HumanMessage 是 harness 注入的上下文
+    （KAT.md 项目指令 / 技能全文 / 召回记忆）：位于开头的作为稳定前缀保护，
+    不会被历史截断或摘要；位于轮次中的属于当前轮次的延续，不另起一轮。
     """
     prefix: list[BaseMessage] = []
     turns: list[list[BaseMessage]] = []
     idx = 0
-    while idx < len(messages) and not isinstance(messages[idx], HumanMessage):
-        prefix.append(messages[idx])
+    while idx < len(messages):
+        msg = messages[idx]
+        if isinstance(msg, HumanMessage) and not is_system_reminder_text(getattr(msg, "content", "")):
+            break
+        prefix.append(msg)
         idx += 1
     for msg in messages[idx:]:
         is_new_turn = bool(
@@ -203,7 +207,7 @@ class ContextManager:
         1. 较早轮次的 tool 输出做预览截断；
         2. 超过 recent_turns 的轮次截断；
         3. 仍超限时（或 force_summary=True）对早期 summary_trigger_turns 轮做摘要，
-           组装 system_prompt + skills + tools + 历史摘要 + 最近 n 轮对话。
+           组装 system_prompt + KAT.md 指令 + 历史摘要 + 最近 n 轮对话。
         """
         b = self.budget(model_name)
         original_tokens = count_messages_tokens(messages)

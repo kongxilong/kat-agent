@@ -13,7 +13,7 @@
 
 | 模块 | 文件 | 职责 | 对应项目责任 |
 |---|---|---|---|
-| 配置 | `config.py` | 读取 `conf.yaml` 的 `AGENTIC` 段与环境变量，LLM 可插拔 | — |
+| 配置 / 用户根目录 | `config.py` / `paths.py` / `project_context.py` | 读取 `~/.kat/conf.yaml`（回退工程 `conf.yaml`）的 `AGENTIC` 段与环境变量；相对路径映射到 `~/.kat`；加载工作目录 `KAT.md` 注入 prompt | — |
 | LLM 适配 | `llm.py` | `ChatModel` 协议；配了真实模型走 ChatOpenAI + `fallback_model`/`fallbacks` 主备切换，否则离线 `MockChatModel` | 2 |
 | 模型清单与用量 | `models.py` / `usage.py` | 可选模型汇总、会话级切换；按次记录 token 消耗的本地账本 | 2 |
 | 存储底座 | `storage/` | 单 SQLite 分表模拟 Redis + MySQL，内嵌 FTS5/vec0 | 1/2/3/4 |

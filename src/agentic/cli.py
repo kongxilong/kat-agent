@@ -29,6 +29,7 @@ from .memory import MemoryManager
 from .db_log import configure_db_query_log
 from .io_log import DB_FILE_NAME, IO_FILE_NAME, load_io_records
 from .models import active_model_name, build_llm_config, find_model_option, load_model_options
+from .paths import resolve_kat_path
 from .observability import (
     EventReporter,
     configure_logging,
@@ -113,7 +114,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--conversation-id", default=None, help="业务会话 ID（不填等于 session-id）")
     p.add_argument("--user-id", default="default", help="交互用户 ID")
     p.add_argument("--log-level", default=None, help="运行日志级别（DEBUG/INFO/WARNING/ERROR）")
-    p.add_argument("--log-dir", default=None, help="运行日志目录（默认 data/logs）")
+    p.add_argument("--log-dir", default=None, help="运行日志目录（默认 ~/.kat/logs）")
     p.add_argument("--log-json", action="store_true", help="文本日志使用 JSON 格式")
     p.add_argument("--log-console", action="store_true", help="同时在控制台输出运行日志")
     p.add_argument("--no-log", action="store_true", help="关闭运行日志落盘")
@@ -200,7 +201,7 @@ def _build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("model", help="列出当前配置的可选模型（交互终端可用 /model <名称> 切换）")
     _add_db_arg(s)
     s.add_argument("name", nargs="?", default=None, help="按槽位名或模型名查看指定模型")
-    s.add_argument("--conf", default=None, help="指定 conf.yaml 路径")
+    s.add_argument("--conf", default=None, help="指定配置文件路径（默认 ~/.kat/conf.yaml）")
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("stat", help="查看当前 session 的模型与 token 消耗统计")
@@ -248,13 +249,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("mcp", help="查看/连接 MCP Server 配置与工具（--connect 实际握手并列出工具）")
     _add_db_arg(s)
-    s.add_argument("--conf", default=None, help="指定 conf.yaml 路径")
+    s.add_argument("--conf", default=None, help="指定配置文件路径（默认 ~/.kat/conf.yaml）")
     s.add_argument("--connect", action="store_true", help="实际连接各 MCP Server 并列出注册后的 mcp_<tool> 工具")
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("init-db", help="初始化 SQLite 数据库（主库 + 追踪库，幂等；--reset 清空重建）")
     _add_db_arg(s)
-    s.add_argument("--conf", default=None, help="指定 conf.yaml 路径")
+    s.add_argument("--conf", default=None, help="指定配置文件路径（默认 ~/.kat/conf.yaml）")
     s.add_argument("--dim", type=int, default=None, help="向量维度（默认读取配置 embed_dim）")
     s.add_argument("--trace-db", default=None, help="覆盖 LangSmith 追踪库路径")
     s.add_argument("--no-trace", action="store_true", help="不创建/升级追踪库")
@@ -509,7 +510,7 @@ def cmd_demo(args: argparse.Namespace) -> None:
     root = Path(__file__).resolve().parents[2]
     cfg = _cfg(args)
     if not getattr(args, "db", None):
-        cfg.db_path = "data/agentic_demo.sqlite"
+        cfg.db_path = resolve_kat_path(None, "db/agentic_demo.sqlite")
     cfg.skills_dir = str(root / "example" / "agentic" / "skills")
     kb = root / "example" / "agentic" / "knowledge"
     pipe = AgenticPipeline(cfg)

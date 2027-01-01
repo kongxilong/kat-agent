@@ -156,7 +156,7 @@ AGENTIC:
 
 ## 7. 事件、日志与排查
 
-审批过程会发出以下结构化事件（写入 `data/logs/<session_id>/agentic_events.jsonl` 与 LangSmith 本地追踪）：
+审批过程会发出以下结构化事件（写入 `~/.kat/logs/<session_id>/agentic_events.jsonl` 与 LangSmith 本地追踪）：
 
 | 事件 | 时机 | 关键字段 |
 | --- | --- | --- |

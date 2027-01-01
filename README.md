@@ -7,6 +7,7 @@
 ## 主要能力
 
 - **多轮交互终端**：启动直接进入终端，自然语言即多轮会话；回答 token 级流式输出（首 token 即打印，`--no-stream` / `KAT_AGENTIC_STREAM=0` 可关闭）；启动时可选择续接历史 session 或新建，其他能力统一 `/cmd`（`/skills`、`/sessions`、`/model`、`/stat`、`/traces` 等）。
+- **用户配置根目录 `~/.kat`**：配置、技能、日志与 SQLite 库默认落在 `~/.kat/`（`conf.yaml` / `skills/` / `logs/` / `db/agentic.sqlite`），可用 `KAT_HOME` 覆盖；工作目录下的 `KAT.md` 对齐 Claude Code 的 `CLAUDE.md`，以 `<system-reminder>` 注入 system prompt 之后、所有对话历史之前的第一条 user 消息。
 - **完整 RAG 链路**：意图路由（规则/缓存/小模型）、精准与向量语义缓存、多轮指代消解、BM25 + 向量混合召回 + RRF + 模型精排、Small-to-Big、CRAG 自反思。
 - **LangGraph ReAct Harness**：Top-K 动态加载 Skills/Tools/Memory；内置遵循 MCP 协议的 Server/Client，`AGENTIC.mcp` 配置 stdio / HTTP MCP Server，远端工具以 `mcp_<tool_name>` 注册为普通 Tool 传给模型，执行前自动剥离 `mcp_` 前缀再调用；工具并发保序执行、超时与指数退避重试。
 - **主备模型容错**：`fallback_model` / `fallbacks` 配置备用模型，主模型限流或失败自动切换（流式调用在尚未输出 token 时同样自动切换 backup）；`/model` 会话内切换模型，`/stat` 按次记录并合计 token 消耗（`usage.jsonl`）。
@@ -31,7 +32,7 @@ chmod +x install.sh
 # (e.g., set `OPENAI_API_KEY` and optionally `CODEX_PROFILE` in your environment).
 cp .env.example .env
 
-cp conf.yaml.example conf.yaml
+mkdir -p ~/.kat && cp conf.yaml.example ~/.kat/conf.yaml   # 用户配置（项目根 conf.yaml 作为回退）
 
 source .venv/bin/activate
 
@@ -42,7 +43,7 @@ source .venv/bin/activate
 ### 2. （可选）配置真实模型
 
 ```bash
-cp conf.yaml.example conf.yaml
+mkdir -p ~/.kat && cp conf.yaml.example ~/.kat/conf.yaml
 ```
 
 在 `conf.yaml` 中填入 `AGENTIC.LLM`（也可用环境变量 `KAT_AGENTIC_BASE_URL` / `KAT_AGENTIC_API_KEY` / `KAT_AGENTIC_MODEL`）：
@@ -64,7 +65,7 @@ AGENTIC:
 建表 DDL 内置于各 Store，运行时首次使用会自动建库；若想在启动前显式建好（幂等，可重复执行）：
 
 ```bash
-.venv/bin/python scripts/init_db.py          # 主库 data/agentic.sqlite + 追踪库 data/logs/langsmith_traces.sqlite
+.venv/bin/python scripts/init_db.py          # 主库 ~/.kat/db/agentic.sqlite + 追踪库 ~/.kat/logs/langsmith_traces.sqlite
 .venv/bin/python scripts/init_db.py --json   # JSON 输出结果；--reset 清空重建，--retrieval-db 额外建独立检索库
 ```
 

@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .config import AgenticConfig, LLMConfig, ROOT, _load_yaml
+from .config import AgenticConfig, LLMConfig, _load_yaml
+from .paths import resolve_conf_path
 
 
 @dataclass
@@ -54,7 +55,7 @@ def load_model_options(
     cfg: AgenticConfig, conf_path: str | Path | None = None
 ) -> list[ModelOption]:
     """汇总当前配置中的可选模型，标记当前生效模型与备用模型。"""
-    raw = _load_yaml(Path(conf_path) if conf_path else ROOT / "conf.yaml")
+    raw = _load_yaml(resolve_conf_path(conf_path))
     options: list[ModelOption] = []
     seen: set[tuple[str, str, str]] = set()
 

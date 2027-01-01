@@ -2,7 +2,7 @@
 
 > 系列文档：[返回使用主文档](../agentic.md)
 
-默认路径 `data/agentic.sqlite`，由 `storage/schema.py` 的 `ddl()` 一次建好。一个文件内按前缀/职责模拟两套系统，同时内嵌 FTS5 与 sqlite-vec 虚拟表。
+默认路径 `~/.kat/db/agentic.sqlite`（用户配置根目录，可用 `KAT_HOME` 覆盖），由 `storage/schema.py` 的 `ddl()` 一次建好。一个文件内按前缀/职责模拟两套系统，同时内嵌 FTS5 与 sqlite-vec 虚拟表。
 
 ## Redis mock（`cache_*`，带 TTL）
 
@@ -35,7 +35,7 @@
 ## 初始化 / 升级 / 重建数据库
 
 工程**没有**单独的 `.sql` 文件，建表 DDL 以各 Store 的 `CREATE TABLE IF NOT EXISTS` 与迁移逻辑为唯一事实来源；
-运行时会按配置路径自动建库（`LocalStore` → `data/agentic.sqlite`、`LocalTraceStore` → `data/logs/langsmith_traces.sqlite`），
+运行时会按配置路径自动建库（`LocalStore` → `~/.kat/db/agentic.sqlite`、`LocalTraceStore` → `~/.kat/logs/langsmith_traces.sqlite`），
 所以首次使用即使不执行任何建库命令也能直接运行。
 
 若希望在开始使用前显式把库建好（创建目录、建表、建索引、校验表结构），可使用以下任意一种入口，均**幂等**可重复执行：
@@ -55,8 +55,8 @@
 
 | 库 | 默认路径 | 说明 |
 |---|---|---|
-| 主库 `agentic` | `data/agentic.sqlite` | 业务表 + Redis mock 缓存表 + 检索底座表（`documents/chunks/chunks_fts/chunks_vec`） |
-| 追踪库 `traces` | `data/logs/langsmith_traces.sqlite`（`AGENTIC.langsmith.db_path`） | 本地 LangSmith 兼容 `runs` 表与索引 |
+| 主库 `agentic` | `~/.kat/db/agentic.sqlite`（`AGENTIC.db_path`） | 业务表 + Redis mock 缓存表 + 检索底座表（`documents/chunks/chunks_fts/chunks_vec`） |
+| 追踪库 `traces` | `~/.kat/logs/langsmith_traces.sqlite`（`AGENTIC.langsmith.db_path`） | 本地 LangSmith 兼容 `runs` 表与索引 |
 | 独立检索库 `retrieval`（可选） | 由 `--retrieval-db PATH` 指定 | 仅 `HybridStore` 单库模式使用（`documents/chunks/chunks_fts/chunks_vec`） |
 
 注意：

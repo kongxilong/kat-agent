@@ -20,6 +20,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from ..paths import resolve_kat_path
+
 # SQLite 主库文件及 WAL / SHM / 回滚日志侧车文件
 _DB_SIDECARS = ("", "-wal", "-shm", "-journal")
 
@@ -111,7 +113,7 @@ def init_databases(
 
     Args:
         cfg: ``AgenticConfig``；缺省时按默认 ``conf.yaml``（含环境变量覆盖）加载。
-        db_path: 覆盖主库路径（默认 ``cfg.db_path``，即 ``data/agentic.sqlite``）。
+        db_path: 覆盖主库路径（默认 ``cfg.db_path``，即 ``~/.kat/db/agentic.sqlite``）。
         dim: 向量维度（默认 ``cfg.embed_dim``）；已有库不会自动改维度，换维度需 ``reset=True``。
         trace_db_path: 覆盖追踪库路径（默认 ``cfg.langsmith.db_path``）。
         with_trace: 是否同时创建/升级追踪库，默认 True。
@@ -124,7 +126,7 @@ def init_databases(
         cfg = AgenticConfig.load()
 
     dim_value = int(dim or getattr(cfg, "embed_dim", 512) or 512)
-    log_dir = Path(getattr(cfg, "log_dir", "data/logs") or "data/logs")
+    log_dir = Path(resolve_kat_path(getattr(cfg, "log_dir", None), "logs"))
     log_dir.mkdir(parents=True, exist_ok=True)
 
     langsmith = getattr(cfg, "langsmith", None)

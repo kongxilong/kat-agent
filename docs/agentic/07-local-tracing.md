@@ -6,7 +6,7 @@
 `chain / llm / tool / retriever` 的完整调用树，按 LangSmith Run 数据模型
 （`run_id / parent_run_id / run_type / inputs / outputs / error / latency_ms / tokens /
 session_id / conversation_id / request_id / user_id`）写入本机 SQLite，
-默认路径 `data/logs/langsmith_traces.sqlite`。**默认不会向云端发送任何数据**。
+默认路径 `~/.kat/logs/langsmith_traces.sqlite`。**默认不会向云端发送任何数据**。
 
 ## 快速使用（零外部服务）
 
@@ -84,7 +84,7 @@ AGENTIC:
     mode: self_hosted
     endpoint: http://localhost:1984
     project: kat-agentic
-    db_path: data/logs/langsmith_traces.sqlite
+    db_path: ~/.kat/logs/langsmith_traces.sqlite
 ```
 
 也可通过启动参数或环境变量覆盖：`--langsmith-mode local|self_hosted|off`、

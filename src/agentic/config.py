@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Kat Agentic RAG 配置：集中管理 LLM、存储、检索与运行时参数。
 
-配置优先级：环境变量 > conf.yaml 的 AGENTIC 段 > 默认值。
+配置优先级：环境变量 > ``~/.kat/conf.yaml`` 的 AGENTIC 段 > 默认值。
+配置根目录默认为 ``~/.kat``（可用 ``KAT_HOME`` 覆盖）；db / skills / logs 等
+相对路径均相对该目录解析，历史 ``data/...`` 路径自动映射到 ``~/.kat``。
 真实 LLM 只需在 conf.yaml 填好 AGENTIC.LLM 或在环境变量提供
 KAT_AGENTIC_BASE_URL / KAT_AGENTIC_API_KEY / KAT_AGENTIC_MODEL；
 未配置时自动降级为离线 MockLLM，保证链路可脱离密钥跑通。
@@ -24,7 +26,9 @@ LLM 容错与上下文窗口：
   （KAT_AGENTIC_LANGSMITH_* 环境变量可覆盖，默认不上传云端）；
   AGENTIC.mcp 配置 MCP（Model Context Protocol）Server（stdio/http），
   启动时连接并拉取工具，以 ``mcp_<tool_name>`` 前缀注册进 ToolRegistry 供模型调用
-  （KAT_AGENTIC_MCP_ENABLED / KAT_AGENTIC_MCP_SERVERS 环境变量可覆盖）。
+  （KAT_AGENTIC_MCP_ENABLED / KAT_AGENTIC_MCP_SERVERS 环境变量可覆盖）；
+  AGENTIC.kat_md_enabled / kat_md_path 控制工作目录 KAT.md 的项目指令注入
+  （对齐 Claude Code 的 CLAUDE.md，作为 system prompt 之后的第一条 user 消息）。
 """
 
 from __future__ import annotations
@@ -38,10 +42,14 @@ from typing import Any
 import yaml
 
 from .mcp.config import MCPConfig
+from .paths import ROOT, kat_home, resolve_conf_path, resolve_kat_path
 from .permissions import PermissionConfig
 from .tracing import LangSmithConfig
 
-ROOT = Path(__file__).resolve().parents[2]
+__all__ = [
+    "ROOT", "AgenticConfig", "LLMConfig", "kat_home",
+    "resolve_conf_path", "resolve_kat_path", "_load_yaml",
+]
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -176,10 +184,14 @@ class LLMConfig:
 @dataclass
 class AgenticConfig:
     # 单 SQLite 文件，同时模拟 Redis（KV/TTL/语义缓存）与 MySQL（业务表）
-    db_path: str = "data/agentic.sqlite"
-    skills_dir: str = "example/agentic/skills"
+    db_path: str = field(default_factory=lambda: resolve_kat_path(None, "db/agentic.sqlite"))
+    skills_dir: str = field(default_factory=lambda: resolve_kat_path(None, "skills"))
     embed_model: str = "BAAI/bge-small-zh-v1.5"
     embed_dim: int = 512
+
+    # 工作目录 KAT.md 项目指令（对齐 Claude Code 的 CLAUDE.md 注入位置）
+    kat_md_enabled: bool = True
+    kat_md_path: str = ""  # 留空自动读取 <cwd>/KAT.md 与 ~/.kat/KAT.md
 
     # Harness
     max_steps: int = 8
@@ -222,7 +234,7 @@ class AgenticConfig:
 
     # 运行日志与终端 Spinner
     log_enabled: bool = True
-    log_dir: str = "data/logs"
+    log_dir: str = field(default_factory=lambda: resolve_kat_path(None, "logs"))
     log_per_session: bool = True
     log_level: str = "INFO"
     log_json: bool = False
@@ -261,7 +273,7 @@ class AgenticConfig:
 
     @classmethod
     def load(cls, conf_path: str | Path | None = None) -> "AgenticConfig":
-        path = Path(conf_path) if conf_path else ROOT / "conf.yaml"
+        path = Path(conf_path) if conf_path else resolve_conf_path()
         raw = _load_yaml(path)
         section = raw.get("AGENTIC", {}) or {}
         if not isinstance(section, dict):
@@ -326,6 +338,10 @@ class AgenticConfig:
         def g(key: str, default: Any) -> Any:
             return os.environ.get(f"KAT_AGENTIC_{key.upper()}", section.get(key, default))
 
+        def p(key: str, default_subpath: str) -> str:
+            """路径字段统一相对 ~/.kat 解析（兼容历史 data/... 配置）。"""
+            return resolve_kat_path(g(key, ""), default_subpath)
+
         model_windows = _env_json(
             "KAT_AGENTIC_MODEL_TOKEN_WINDOWS", section.get("model_token_windows", {})
         )
@@ -344,8 +360,10 @@ class AgenticConfig:
         mcp_cfg = MCPConfig.from_dict(mcp_raw)
 
         return cls(
-            db_path=str(g("db_path", "data/agentic.sqlite")),
-            skills_dir=str(g("skills_dir", "example/agentic/skills")),
+            db_path=p("db_path", "db/agentic.sqlite"),
+            skills_dir=p("skills_dir", "skills"),
+            kat_md_enabled=_env_bool("KAT_AGENTIC_KAT_MD_ENABLED", section.get("kat_md_enabled", True)),
+            kat_md_path=str(g("kat_md_path", "")),
             embed_model=str(g("embed_model", "BAAI/bge-small-zh-v1.5")),
             embed_dim=_env_int("KAT_AGENTIC_EMBED_DIM", section.get("embed_dim", 512)),
             max_steps=_env_int("KAT_AGENTIC_MAX_STEPS", section.get("max_steps", 8)),
@@ -392,7 +410,7 @@ class AgenticConfig:
             ),
             context_token_budget=_env_int("KAT_AGENTIC_CONTEXT_TOKEN_BUDGET", section.get("context_token_budget", 6000)),
             log_enabled=_env_bool("KAT_AGENTIC_LOG_ENABLED", section.get("log_enabled", True)),
-            log_dir=str(g("log_dir", "data/logs")),
+            log_dir=p("log_dir", "logs"),
             log_per_session=_env_bool(
                 "KAT_AGENTIC_LOG_PER_SESSION", section.get("log_per_session", True)
             ),

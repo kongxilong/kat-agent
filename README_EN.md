@@ -7,6 +7,7 @@ A local-first Agentic RAG platform for internal knowledge Q&A and general-purpos
 ## Key Capabilities
 
 - **Interactive REPL**: starts directly in a multi-turn chat terminal (natural language = conversation; everything else is `/cmd`), with token-level streaming output (`--no-stream` / `KAT_AGENTIC_STREAM=0` to disable). On startup, choose to resume an existing `session_id` or start a new one.
+- **User config root `~/.kat`**: config, skills, logs and SQLite databases default to `~/.kat/` (`conf.yaml` / `skills/` / `logs/` / `db/agentic.sqlite`), overridable via `KAT_HOME`. `KAT.md` in the working directory mirrors Claude Code's `CLAUDE.md`, injected as a `<system-reminder>` user message right after the system prompt and before all conversation history.
 - **Full RAG pipeline**: intent routing (rules / cache / small model), exact + vector semantic cache, coreference rewrite, BM25 + vector hybrid recall with RRF and model reranking, Small-to-Big expansion, and CRAG self-reflection.
 - **LangGraph ReAct harness**: dynamic Top-K Skills / Tools / Memory, unified local & MCP tool contract, parallel ordered tool execution, timeouts, and exponential-backoff retries.
 - **Primary/backup model failover**: configure `fallback_model` / `fallbacks`; automatic failover on rate limits or errors (streaming switches models only before the first token is emitted). `/model` switches models per session, `/stat` tracks per-call token usage in a local ledger (`usage.jsonl`).
@@ -31,7 +32,7 @@ chmod +x install.sh
 # (e.g., set `OPENAI_API_KEY` and optionally `CODEX_PROFILE` in your environment).
 cp .env.example .env
 
-cp conf.yaml.example conf.yaml
+mkdir -p ~/.kat && cp conf.yaml.example ~/.kat/conf.yaml   # user config (project-root conf.yaml remains a fallback)
 
 source .venv/bin/activate
 
@@ -42,7 +43,7 @@ Includes `fastembed`, `sqlite-vec`, and `jieba`. The local embedding model is do
 ### 2. (Optional) Configure an LLM
 
 ```bash
-cp conf.yaml.example conf.yaml
+mkdir -p ~/.kat && cp conf.yaml.example ~/.kat/conf.yaml   # user config (project-root conf.yaml remains a fallback)
 ```
 
 Set `AGENTIC.LLM` in `conf.yaml` (or use `KAT_AGENTIC_BASE_URL` / `KAT_AGENTIC_API_KEY` / `KAT_AGENTIC_MODEL`):
@@ -64,7 +65,7 @@ Leave it unset to use the offline `MockChatModel` and try every command without 
 Schemas are created automatically on first use; to create them explicitly up front (idempotent):
 
 ```bash
-.venv/bin/python scripts/init_db.py          # data/agentic.sqlite + data/logs/langsmith_traces.sqlite
+.venv/bin/python scripts/init_db.py          # ~/.kat/db/agentic.sqlite + ~/.kat/logs/langsmith_traces.sqlite
 .venv/bin/python scripts/init_db.py --json   # JSON output; --reset drops & rebuilds, --retrieval-db adds a standalone retrieval DB
 ```
 
