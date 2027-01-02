@@ -46,9 +46,46 @@ def estimate_tokens(text: str) -> int:
     return max(1, math.ceil(zh * 1.5 + other * 0.35))
 
 
+# 单张图片的粗略 token 估算（多模态模型按图块计费，用固定值近似）
+IMAGE_TOKEN_ESTIMATE = 850
+
+
+def content_text(content: Any) -> str:
+    """把消息 content（str 或多模态内容块）转为纯文本：图片块记为 ``[image]``。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                if item.get("type") in ("image_url", "image"):
+                    parts.append("[image]")
+                elif isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                else:
+                    parts.append(str(item.get("type") or ""))
+        return "\n".join(p for p in parts if p)
+    return str(content or "")
+
+
+def _content_tokens(content: Any) -> int:
+    if isinstance(content, str):
+        return estimate_tokens(content)
+    if isinstance(content, list):
+        total = 0
+        for item in content:
+            if isinstance(item, dict) and item.get("type") in ("image_url", "image"):
+                total += IMAGE_TOKEN_ESTIMATE
+            else:
+                total += estimate_tokens(content_text([item]) if not isinstance(item, str) else item)
+        return total
+    return estimate_tokens(str(content or ""))
+
+
 def message_tokens(msg: BaseMessage) -> int:
-    content = msg.content if isinstance(msg.content, str) else str(msg.content)
-    n = estimate_tokens(content)
+    n = _content_tokens(msg.content)
     if isinstance(msg, AIMessage) and msg.tool_calls:
         n += sum(estimate_tokens(str(c.get("args", {}))) + 8 for c in msg.tool_calls)
     return n
@@ -171,7 +208,7 @@ class ContextManager:
                 elif isinstance(m, AIMessage) and m.content:
                     lines.append(f"[assistant] {str(m.content)[:400]}")
                 elif isinstance(m, HumanMessage):
-                    lines.append(f"[user] {str(m.content)[:400]}")
+                    lines.append(f"[user] {content_text(m.content)[:400]}")
         raw = "\n".join(x for x in lines if x).strip()
         if not raw:
             return ""
@@ -226,7 +263,7 @@ class ContextManager:
                 continue
             new_turn = []
             for m in turn:
-                if isinstance(m, ToolMessage) and len(str(m.content)) > b.tool_preview_chars:
+                if isinstance(m, ToolMessage) and len(content_text(m.content)) > b.tool_preview_chars:
                     new_turn.append(_preview_tool_message(m, b.tool_preview_chars))
                     truncated_tools += 1
                 else:

@@ -30,10 +30,15 @@ LLM 容错与上下文窗口：
   AGENTIC.kat_md_enabled / kat_md_path 控制工作目录 KAT.md 的项目指令注入
   （对齐 Claude Code 的 CLAUDE.md，作为 system prompt 之后的第一条 user 消息）；
   AGENTIC.builtin_tools_enabled / workspace 控制 Claude 风格内置工具
-  （Read/Write/Edit/Glob/Grep/Bash/BashOutput/KillShell/WebFetch/WebSearch/任务族/AskUserQuestion）
+  （Read/Write/Edit/Glob/Grep/Bash/BashOutput/KillShell/WebFetch/WebSearch/任务族/AskUserQuestion，
+  以及 Agent 子代理、规划模式、ToolSearch、NotebookEdit、LSP、Worktree、Cron、Monitor、Workflow、Artifact）
   是否注册，以及文件/命令工具的工作根目录（默认当前进程目录，KAT_AGENTIC_WORKSPACE 可覆盖）；
   AGENTIC.agent_profile 选择 System Prompt 角色：auto（默认：启用内置工具时用 coding，
-  否则 customer_service）/ coding / assistant / customer_service（KAT_AGENTIC_AGENT_PROFILE 可覆盖）。
+  否则 customer_service）/ coding / assistant / customer_service（KAT_AGENTIC_AGENT_PROFILE 可覆盖）；
+  AGENTIC.sandbox_mode 控制 Bash 的操作系统级沙箱：off（默认）/ workspace（仅允许写工作目录与临时目录）
+  / strict（再禁用网络），macOS 使用 sandbox-exec，Linux 使用 bwrap（KAT_AGENTIC_SANDBOX_MODE 可覆盖）；
+  AGENTIC.lsp_servers / lsp_enabled 控制 LSP 语言服务器命令映射（KAT_AGENTIC_LSP_SERVERS 可覆盖）；
+  AGENTIC.artifacts_dir 为 Artifact 工具的内容目录（默认 ~/.kat/artifacts）。
 """
 
 from __future__ import annotations
@@ -187,6 +192,7 @@ class LLMConfig:
 
 
 VALID_AGENT_PROFILES = ("auto", "coding", "assistant", "customer_service")
+VALID_SANDBOX_MODES = ("off", "workspace", "strict")
 _PROFILE_PROMPT_NAMES = {
     "coding": "system_coding",
     "assistant": "system_assistant",
@@ -197,6 +203,11 @@ _PROFILE_PROMPT_NAMES = {
 def _normalize_agent_profile(value: Any) -> str:
     profile = str(value or "auto").strip().lower() or "auto"
     return profile if profile in VALID_AGENT_PROFILES else "auto"
+
+
+def _normalize_sandbox_mode(value: Any) -> str:
+    mode = str(value or "off").strip().lower() or "off"
+    return mode if mode in VALID_SANDBOX_MODES else "off"
 
 
 @dataclass
@@ -211,11 +222,18 @@ class AgenticConfig:
     kat_md_enabled: bool = True
     kat_md_path: str = ""  # 留空自动读取 <cwd>/KAT.md 与 ~/.kat/KAT.md
 
-    # Claude 风格内置工具（Read/Write/Edit/Glob/Grep/Bash/WebFetch/WebSearch/任务族/AskUserQuestion）
+    # Claude 风格内置工具（文件/命令/联网/任务族/提问 + 子代理/规划/Worktree/Cron/Monitor/Workflow/Artifact）
     builtin_tools_enabled: bool = True
     workspace: str = ""  # 文件与命令工具的工作根目录；留空使用进程当前工作目录
     # Agent 角色：auto / coding / assistant / customer_service
     agent_profile: str = "auto"
+    # Bash 操作系统级沙箱：off / workspace / strict
+    sandbox_mode: str = "off"
+    # LSP 工具：语言 -> 启动命令列表；留空使用内置默认（pyright / typescript-language-server / gopls / rust-analyzer）
+    lsp_enabled: bool = True
+    lsp_servers: dict[str, list[str]] = field(default_factory=dict)
+    # Artifact 工具内容目录
+    artifacts_dir: str = field(default_factory=lambda: resolve_kat_path(None, "artifacts"))
 
     # Harness
     max_steps: int = 24
@@ -226,8 +244,8 @@ class AgenticConfig:
     tool_timeout: float = 30.0
     tool_parallel: bool = True
 
-    # Token 窗口与上下文压缩
-    token_window: int = 20000
+    # Token 窗口与上下文压缩（默认按主流长上下文模型 128k 设置，可按模型覆盖）
+    token_window: int = 128000
     model_token_windows: dict[str, int] = field(default_factory=dict)
     context_recent_turns: int = 6
     context_preview_after_turns: int = 4
@@ -403,6 +421,18 @@ class AgenticConfig:
             agent_profile=_normalize_agent_profile(
                 os.environ.get("KAT_AGENTIC_AGENT_PROFILE") or section.get("agent_profile", "auto")
             ),
+            sandbox_mode=_normalize_sandbox_mode(
+                os.environ.get("KAT_AGENTIC_SANDBOX_MODE") or section.get("sandbox_mode", "off")
+            ),
+            lsp_enabled=_env_bool("KAT_AGENTIC_LSP_ENABLED", section.get("lsp_enabled", True)),
+            lsp_servers={
+                str(k): [str(x) for x in v]
+                for k, v in (
+                    _env_json("KAT_AGENTIC_LSP_SERVERS", section.get("lsp_servers", {})) or {}
+                ).items()
+                if isinstance(v, (list, tuple)) and v
+            },
+            artifacts_dir=p("artifacts_dir", "artifacts"),
             embed_model=str(g("embed_model", "BAAI/bge-small-zh-v1.5")),
             embed_dim=_env_int("KAT_AGENTIC_EMBED_DIM", section.get("embed_dim", 512)),
             max_steps=_env_int("KAT_AGENTIC_MAX_STEPS", section.get("max_steps", 24)),
@@ -412,7 +442,7 @@ class AgenticConfig:
             tool_retry_backoff=_env_float("KAT_AGENTIC_TOOL_RETRY_BACKOFF", section.get("tool_retry_backoff", 0.5)),
             tool_timeout=_env_float("KAT_AGENTIC_TOOL_TIMEOUT", section.get("tool_timeout", 30.0)),
             tool_parallel=_env_bool("KAT_AGENTIC_TOOL_PARALLEL", section.get("tool_parallel", True)),
-            token_window=_env_int("KAT_AGENTIC_TOKEN_WINDOW", section.get("token_window", 20000)),
+            token_window=_env_int("KAT_AGENTIC_TOKEN_WINDOW", section.get("token_window", 128000)),
             model_token_windows={str(k): int(v) for k, v in model_windows.items()},
             context_recent_turns=_env_int("KAT_AGENTIC_CONTEXT_RECENT_TURNS", section.get("context_recent_turns", 6)),
             context_preview_after_turns=_env_int(

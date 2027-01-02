@@ -77,6 +77,28 @@ def _chunk_text(content: Any) -> str:
     return str(content)
 
 
+def _message_text(content: Any) -> str:
+    """把消息 content（str 或多模态块列表）转为文本摘要：图片块记为 ``[image]``。"""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                if item.get("type") in ("image_url", "image"):
+                    parts.append("[image]")
+                elif isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                else:
+                    parts.append(json.dumps(item, ensure_ascii=False, default=str)[:200])
+        return "\n".join(p for p in parts if p)
+    return str(content)
+
+
 def _usage_kwargs(usage: dict[str, Any]) -> dict[str, Any]:
     return {
         "input_tokens": int(usage.get("input_tokens") or 0),
@@ -130,7 +152,7 @@ def _estimated_usage(messages: list[dict[str, Any]], resp: LLMResponse) -> dict[
     parts: list[str] = []
     for m in messages:
         content = m.get("content", "")
-        parts.append(content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, default=str))
+        parts.append(_message_text(content))
         if m.get("name"):
             parts.append(str(m["name"]))
     out_parts = [resp.content or ""]
@@ -288,7 +310,10 @@ class OpenAIChatModel:
             )
             for c in getattr(ai, "tool_calls", []) or []
         ]
-        resp = LLMResponse(content=ai.content or "", tool_calls=calls)
+        resp = LLMResponse(
+            content=ai.content if isinstance(ai.content, str) else _chunk_text(ai.content),
+            tool_calls=calls,
+        )
         resp.usage = _extract_usage(ai, messages, resp)
         latency_ms = (time.perf_counter() - t0) * 1000
         io_out = record_io(
@@ -569,13 +594,13 @@ class MockChatModel:
         user_text = ""
         for m in reversed(messages):
             if m.get("role") == "user":
-                user_text = str(m.get("content", ""))
+                user_text = _message_text(m.get("content", ""))
                 break
 
         if observations:
             parts = []
             for obs in observations:
-                content = str(obs.get("content", ""))
+                content = _message_text(obs.get("content", ""))
                 try:
                     parsed = json.loads(content)
                     if isinstance(parsed, dict) and parsed.get("answer"):

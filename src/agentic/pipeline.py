@@ -23,6 +23,7 @@ from .config import AgenticConfig
 from .db_log import configure_db_query_log
 from .harness import (
     AgentRuntime,
+    PlanModeController,
     Skill,
     ToolRegistry,
     load_skills,
@@ -38,7 +39,12 @@ from .knowledge import (
 )
 from .llm import ChatModel, create_chat_model
 from .memory import MemoryManager
-from .permissions import ApprovalHandler, PermissionManager, is_read_only_tool
+from .permissions import (
+    ApprovalHandler,
+    PermissionConfig,
+    PermissionManager,
+    is_read_only_tool,
+)
 from .prompts import prompt_loader
 from .observability import (
     EventReporter,
@@ -112,6 +118,8 @@ class AgenticPipeline:
             self.registry, ingestor=self.ingestor, retriever=self.retriever, crag=self.crag
         )
         self.permissions = PermissionManager(self.cfg.permissions)
+        # 规划模式控制器（EnterPlanMode / ExitPlanMode 与权限层联动）
+        self._plan_controller = PlanModeController(self.permissions, ask_user=self._ask_user)
         if extra_tools:
             self._register_default_tools()
         # Agent 自省工具：使用文档 / 可用 tools / 可用 skills / 当前模式与配置
@@ -121,13 +129,23 @@ class AgenticPipeline:
             skills_provider=lambda: self.skills,
             permissions=self.permissions,
         )
-        # Claude 风格内置工具（Read/Write/Edit/Glob/Grep/Bash/WebFetch/WebSearch/任务族/AskUserQuestion）
+        # Claude 风格内置工具（基础工具 + 子代理/规划/Worktree/Cron/Monitor/Workflow/Artifact/LSP 等）
         if getattr(self.cfg, "builtin_tools_enabled", True):
             register_builtin_tools(
                 self.registry,
                 self.cfg,
                 llm=self.llm,
                 ask_user=self._ask_user,
+                sandbox_mode=getattr(self.cfg, "sandbox_mode", "off"),
+                artifacts_dir=getattr(self.cfg, "artifacts_dir", None),
+                lsp_servers=getattr(self.cfg, "lsp_servers", None),
+                lsp_enabled=getattr(self.cfg, "lsp_enabled", True),
+                cron_runner=self._run_cron_job,
+                subagent_runner=self._run_subagent,
+                tool_runner=self._run_workflow_tool,
+                tool_provider=lambda: self.registry.list_schemas(),
+                plan_controller=self._plan_controller,
+                on_workspace_change=self._on_builtin_workspace_change,
             )
         workspace = str(getattr(self.cfg, "workspace", "") or "").strip()
         self.runtime = AgentRuntime(
@@ -149,7 +167,7 @@ class AgenticPipeline:
         return str(Path(raw).expanduser().resolve()) if raw else str(Path.cwd().resolve())
 
     def set_workspace(self, path: str | Path) -> str:
-        """切换工作目录：同步 cfg.workspace、内置工具状态、runtime.cwd 与 KAT.md 查找目录。"""
+        """切换工作目录：同步 cfg.workspace、内置工具状态（含 LSP）、runtime.cwd 与 KAT.md 查找目录。"""
         target = Path(path).expanduser().resolve()
         if not target.exists() or not target.is_dir():
             raise ValueError(f"工作目录不存在或不是目录: {target}")
@@ -159,6 +177,92 @@ class AgenticPipeline:
             setter(str(target))
         self.runtime.cwd = target
         return str(target)
+
+    def _on_builtin_workspace_change(self, path: Path) -> None:
+        """内置工具（EnterWorktree / ExitWorktree）切换工作目录后的同步回调。"""
+        target = Path(path).expanduser().resolve()
+        self.cfg.workspace = str(target)
+        self.runtime.cwd = target
+
+    def _run_workflow_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        """Workflow 的工具步骤执行器：先过权限闸门，再调用注册表中的工具。"""
+        allowed, reason = self.permissions.check(name, arguments or {})
+        if not allowed:
+            return json.dumps(
+                {"ok": False, "error": "permission_denied", "tool": name, "reason": reason},
+                ensure_ascii=False,
+            )
+        try:
+            result = self.registry.call(name, arguments or {})
+        except Exception as exc:  # noqa: BLE001 - 单步失败作为结果返回给工作流
+            return json.dumps(
+                {"ok": False, "error": str(exc), "tool": name}, ensure_ascii=False
+            )
+        if isinstance(result, str):
+            return result
+        return json.dumps(result, ensure_ascii=False, default=str)
+
+    def _run_cron_job(self, job: Any) -> str:
+        """Cron 到期任务执行器：把 job.prompt 作为一次独立请求交给 Pipeline 处理。"""
+        prompt = str(getattr(job, "prompt", "") or "").strip()
+        if not prompt:
+            return ""
+        resp = self.handle(
+            prompt,
+            conversation_id=f"cron_{getattr(job, 'id', 'job')}",
+            use_cache=False,
+            remember=False,
+        )
+        return str(resp.answer or "")
+
+    def _run_subagent(
+        self, prompt: str, subagent_type: str = "general-purpose",
+        max_steps: int | None = None,
+    ) -> str:
+        """Agent 子代理执行器：创建轻量子 Runtime 复用同一模型 / 工具 / 权限 / 工作目录。
+
+        - general-purpose：可用除 Agent / 交互 / 工作流编排外的全部工具，沿用父权限管理器；
+        - explore / plan：仅暴露只读工具，并强制使用只读的 plan 权限管理器；
+        - 子代理独立 thread、不读写父会话历史（conversation_id 为空），不能递归调用 Agent。
+        """
+        stype = (subagent_type or "general-purpose").strip().lower()
+        excluded = {
+            "Agent", "AskUserQuestion", "EnterPlanMode", "ExitPlanMode",
+            "EnterWorktree", "ExitWorktree", "CronCreate", "CronDelete", "Workflow",
+        }
+        if stype in ("explore", "plan"):
+            tools = [
+                n for n in self.registry.tool_names()
+                if n not in excluded and is_read_only_tool(n)
+            ]
+            perm = PermissionManager(PermissionConfig(enabled=True, mode="plan"))
+            prompt_name = "subagent_explore"
+        else:
+            tools = [n for n in self.registry.tool_names() if n not in excluded]
+            perm = self.permissions
+            prompt_name = "subagent_general"
+        if not tools:
+            return "Error: 没有可供子代理使用的工具。"
+        child = AgentRuntime(
+            self.cfg,
+            self.registry,
+            self.llm,
+            skills=[],
+            permissions=perm,
+            mcp_manager=getattr(self.runtime, "mcp", None),
+            cwd=self.workspace(),
+            interrupt=self.runtime.interrupt,
+        )
+        try:
+            result = child.run(
+                prompt,
+                tool_names=tools,
+                max_steps=max_steps or 12,
+                base_prompt=prompt_loader.get_prompt(prompt_name),
+            )
+            return str(result.answer or "")
+        finally:
+            child.close()
 
     def close(self) -> None:
         closer = getattr(self.registry, "close_builtin_tools", None)

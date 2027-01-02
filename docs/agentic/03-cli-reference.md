@@ -98,6 +98,8 @@ Tab 补全覆盖四类内容，均支持轻度拼写容错（Damerau-Levenshtein
 .venv/bin/python -m src.agentic.cli repl --permission-mode default
 # 编码场景：指定工作目录、编码角色与接受编辑模式
 .venv/bin/python -m src.agentic.cli repl --workspace . --agent-profile coding --permission-mode accept_edits
+# Bash 操作系统级沙箱（off 默认 / workspace 仅允许写工作目录与临时目录 / strict 额外禁网络）
+.venv/bin/python -m src.agentic.cli repl --workspace . --sandbox workspace
 >>> /permissions test create_ticket
 >>> /permissions mode ask
 >>> /workspace                 # 查看当前工作目录

@@ -80,7 +80,7 @@ def test_llm_fallback_all_fail_and_config_candidates(tmp_path):
     )
     candidates = cfg.llm.candidates()
     assert [c.model for c in candidates] == ["primary", "backup-1"]
-    assert cfg.token_window_for("primary") == 20000
+    assert cfg.token_window_for("primary") == 128000
 
     cfg.model_token_windows["backup-1"] = 8000
     assert cfg.token_window_for("backup-1") == 8000

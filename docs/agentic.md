@@ -35,6 +35,7 @@ mkdir -p ~/.kat && cp conf.yaml.example ~/.kat/conf.yaml   # 可选，按需填 
 | `skills_dir` | `~/.kat/skills` | 用户技能目录 |
 | `log_dir` | `~/.kat/logs` | 运行日志、`agent_io.jsonl`、`agent_db.jsonl`、`usage.jsonl` |
 | `langsmith.db_path` | `~/.kat/logs/langsmith_traces.sqlite` | 本地 Run 追踪库 |
+| `artifacts_dir` | `~/.kat/artifacts` | `Artifact` 工具发布的本地 HTML / Markdown / SVG 等产物 |
 
 配置文件与 `KAT_AGENTIC_*` 环境变量中的相对路径统一相对 `~/.kat` 解析；历史 `data/agentic.sqlite`、`data/logs`、`data/skills`、`example/agentic/skills` 写法会自动映射到上表对应目录；显式绝对路径原样使用。
 
@@ -157,7 +158,8 @@ with LocalStore(cfg.db_path, dim=cfg.embed_dim) as store:
 | [07 · 本地 LangSmith 兼容可观测](agentic/07-local-tracing.md) | 本地 Run 树、Web UI、自托管可选与云端防护 |
 | [08 · 扩展 Skills / Tools、LangGraph 进阶与稳定性](agentic/08-harness-and-extensions.md) | Skill/Tool 扩展、自省工具（文档/工具/技能/模式）、Prompt 模板目录、checkpointer、fallback/上下文压缩/并发/中断 |
 | [09 · MCP Server、配置与 Runtime 接入](agentic/09-mcp.md) | MCP 协议 Server/Client、`AGENTIC.mcp` 配置、远端工具接入（对外即远端原名）|
-| [10 · Claude 风格内置工具](agentic/10-builtin-tools.md) | Read/Write/Edit/Glob/Grep/Bash/WebFetch/WebSearch/任务族/AskUserQuestion 的注册、权限、配置与差异 |
-| [11 · 编码 Agent：写代码与创建工程能力](agentic/11-coding-agent.md) | 编码角色提示词、跨轮工具轨迹、后台命令、工作目录切换、`accept_edits` 与缓存安全、与 Claude Code 的差距 |
+| [10 · Claude 风格内置工具](agentic/10-builtin-tools.md) | 全部 30 个内置工具的全景、注册、权限、配置与差异 |
+| [11 · 编码 Agent：写代码与创建工程能力](agentic/11-coding-agent.md) | 编码角色提示词、跨轮工具轨迹、后台命令、工作目录切换、`accept_edits` 与缓存安全、与 Claude Code 的差距现状 |
+| [12 · 扩展内置工具与编排能力](agentic/12-advanced-tools.md) | 子代理 Agent、规划模式、ToolSearch、NotebookEdit、LSP、多模态 Read、Worktree、Cron、Monitor、Workflow、Artifact、Bash 沙箱与默认 128000 token 窗口 |
 
 相关独立文档：[检索引擎](retrieval.md) · [RAG 评测](evaluation.md) · [配置参考](configuration_reference.md) · [旧版 CLI](cli.md) · [版本更新记录](../update_record/)

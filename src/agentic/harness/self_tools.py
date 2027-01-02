@@ -390,6 +390,13 @@ def register_self_tools(
                 "builtin_tools_enabled": bool(
                     getattr(cfg, "builtin_tools_enabled", False)
                 ),
+                "sandbox_mode": str(getattr(cfg, "sandbox_mode", "off") or "off"),
+                "lsp_enabled": bool(getattr(cfg, "lsp_enabled", True)),
+                "artifacts_dir": str(getattr(cfg, "artifacts_dir", "") or ""),
+                "token_window": (
+                    int(cfg.token_window_for(model or ""))
+                    if hasattr(cfg, "token_window_for") else 0
+                ),
                 "max_steps": int(getattr(cfg, "max_steps", 0) or 0),
                 "skills_count": len(skills),
                 "tools_count": len(registry_tools),

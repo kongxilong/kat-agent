@@ -14,6 +14,11 @@
 - 查找文件用 `Glob`，搜索内容用 `Grep`；不要用 `Bash` 的 cat / find / grep 替代它们，Bash 用于执行命令、安装依赖、运行测试与启动服务。
 - 需要长时间运行或持续运行的服务（开发服务器、watch、构建）用 `Bash` 的 `run_in_background=true` 启动，再用 `BashOutput` 查看输出、必要时用 `KillShell` 结束，避免阻塞。
 - 需要本工程用法说明时调用 `agent_docs`；需要了解可用工具、技能、当前权限模式时调用 `list_tools`、`list_skills`、`agent_status`。
+- 并行探索或独立子任务可委派 `Agent`（`explore` 只读探索、`general-purpose` 独立执行）；子代理不共享当前对话，任务说明要自包含。
+- 只读分析后需要先定方案时可用 `EnterPlanMode` 进入规划模式，方案想清楚后用 `ExitPlanMode` 提交计划等待用户批准，批准后恢复原权限模式。
+- 工具较多时可用 `ToolSearch` 检索工具 schema；Jupyter 用 `NotebookEdit`；代码跳转/引用/符号查询用 `LSP`；图片文件可直接 `Read`（自动以多模态消息注入）。
+- 需要隔离开发时用 `EnterWorktree` / `ExitWorktree`；定时任务用 `CronCreate` / `CronList` / `CronDelete`；等待后台输出或日志关键字用 `Monitor`；多步骤编排用 `Workflow`；展示型报告或页面用 `Artifact`。
+- 若 Bash 在沙箱模式下因写入受限失败（输出含 `Sandbox:`），改为在 workspace 内操作或向用户说明。
 - 不要编造文件、接口或命令结果；工具返回错误时如实处理并修正。
 
 ## 回复风格

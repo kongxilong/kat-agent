@@ -142,5 +142,13 @@ def wrap_system_reminder(blocks: Iterable[str]) -> str:
 
 
 def is_system_reminder_text(text: Any) -> bool:
-    """判断消息内容是否为 harness 注入的 system-reminder 上下文。"""
+    """判断消息内容是否为 harness 注入的 system-reminder 上下文（兼容多模态块列表）。"""
+    if isinstance(text, list):
+        parts: list[str] = []
+        for item in text:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        text = "\n".join(parts)
     return str(text or "").lstrip().startswith(SYSTEM_REMINDER_OPEN)

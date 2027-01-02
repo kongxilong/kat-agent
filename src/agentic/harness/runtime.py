@@ -198,25 +198,54 @@ class SequentialToolNode(ToolNode):
         return self._combine_tool_outputs(outputs, input_type)
 
 
-def _to_chat_dicts(messages: list[BaseMessage]) -> list[dict[str, Any]]:
-    """LangChain 消息 -> 本项目的 ChatModel 字典协议。"""
+def _content_to_text(content: Any) -> str:
+    """把消息 content（str 或多模态块列表）转为文本：图片块以 ``[image]`` 占位。"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                if item.get("type") in ("image_url", "image"):
+                    parts.append("[image]")
+                elif isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                else:
+                    parts.append(json.dumps(item, ensure_ascii=False, default=str)[:200])
+            else:
+                parts.append(str(item))
+        return "\n".join(p for p in parts if p)
+    return str(content or "")
+
+
+def _to_chat_dicts(
+    messages: list[BaseMessage], *, sanitize: bool = False
+) -> list[dict[str, Any]]:
+    """LangChain 消息 -> 本项目的 ChatModel 字典协议。
+
+    ``sanitize=True`` 时把多模态内容块（图片 base64）转为文本占位，用于日志 / 最终回答提取，
+    避免 base64 撑爆会话记录；``sanitize=False`` 时保留原始内容块供 LLM 多模态输入。
+    """
     out: list[dict[str, Any]] = []
     for m in messages:
+        content = _content_to_text(m.content) if sanitize else m.content
         if isinstance(m, SystemMessage):
-            out.append({"role": "system", "content": m.content})
+            out.append({"role": "system", "content": content})
         elif isinstance(m, HumanMessage):
-            out.append({"role": "user", "content": m.content})
+            out.append({"role": "user", "content": content})
         elif isinstance(m, ToolMessage):
             out.append(
                 {
                     "role": "tool",
-                    "content": m.content,
+                    "content": content,
                     "name": m.name or "",
                     "tool_call_id": m.tool_call_id or "",
                 }
             )
         elif isinstance(m, AIMessage):
-            item: dict[str, Any] = {"role": "assistant", "content": m.content}
+            item: dict[str, Any] = {"role": "assistant", "content": content}
             if m.tool_calls:
                 item["tool_calls"] = [
                     {
@@ -228,7 +257,7 @@ def _to_chat_dicts(messages: list[BaseMessage]) -> list[dict[str, Any]]:
                 ]
             out.append(item)
         else:
-            out.append({"role": "user", "content": str(m.content)})
+            out.append({"role": "user", "content": _content_to_text(m.content)})
     return out
 
 
@@ -290,7 +319,7 @@ def _conversation_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
                         "kat_summary": True,
                     })
                 continue  # 丢弃每轮重建的 system prompt
-            if isinstance(m, HumanMessage) and is_system_reminder_text(str(m.content)):
+            if isinstance(m, HumanMessage) and is_system_reminder_text(m.content):
                 continue  # 丢弃每轮重新读取的 KAT.md 前缀
             started = True
         if isinstance(m, SystemMessage):
@@ -303,7 +332,7 @@ def _conversation_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
                 item["kat_summary"] = True
             out.append(item)
         elif isinstance(m, HumanMessage):
-            out.append({"role": "user", "content": str(m.content)})
+            out.append({"role": "user", "content": _content_to_text(m.content)[:_MAX_STORED_MSG_CHARS]})
         elif isinstance(m, ToolMessage):
             out.append({
                 "role": "tool",
@@ -898,6 +927,37 @@ class AgentRuntime:
             )
         return tools
 
+    def _pop_builtin_images(self) -> list[dict[str, Any]]:
+        """取出 Read 工具本轮读取的图片（供下一轮 LLM 调用以多模态消息注入）。"""
+        state = getattr(self.registry, "_builtin_state", None)
+        popper = getattr(state, "pop_images", None)
+        if not callable(popper):
+            return []
+        try:
+            return [
+                dict(item) for item in (popper() or [])
+                if isinstance(item, dict) and item.get("data")
+            ]
+        except Exception:  # noqa: BLE001 - 图片注入失败不影响主流程
+            return []
+
+    @staticmethod
+    def _build_image_message(images: list[dict[str, Any]]) -> HumanMessage:
+        paths = [str(img.get("path") or "image") for img in images]
+        note = wrap_system_reminder([
+            f"以下是通过 Read 读取的图片（共 {len(images)} 张），已作为多模态内容附加，"
+            "请结合图片内容继续任务：\n" + "\n".join(f"- {p}" for p in paths)
+        ])
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": note}]
+        for img in images:
+            mime = str(img.get("mime") or "image/png")
+            data = str(img.get("data") or "")
+            blocks.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{data}"},
+            })
+        return HumanMessage(content=blocks, additional_kwargs={"kat_system_reminder": True})
+
     def _prepare(
         self,
         query: str,
@@ -1416,6 +1476,20 @@ class AgentRuntime:
                             additional_kwargs={"kat_system_reminder": True},
                         )
                     )
+            images = self._pop_builtin_images()
+            if images:
+                new_msgs.append(self._build_image_message(images))
+                if rep:
+                    rep.emit(
+                        "context_injected",
+                        message=f"注入 {len(images)} 张图片（多模态 Read）",
+                        step=step,
+                        items=[
+                            {"kind": "image", "name": str(img.get("path") or ""), "chars": 0}
+                            for img in images
+                        ],
+                        chars=sum(len(str(img.get("data") or "")) for img in images),
+                    )
             latency_ms = round((time.perf_counter() - t0) * 1000, 2)
             results = [
                 {
@@ -1795,7 +1869,7 @@ class AgentRuntime:
         pending = list(pending_requests or [])
         thread_id = final_thread_id or session.get("thread_id") or ""
         checkpoint_id = self._current_checkpoint_id(graph, config)
-        final_messages = _to_chat_dicts(list(final.get("messages") or []))
+        final_messages = _to_chat_dicts(list(final.get("messages") or []), sanitize=True)
         answer = ""
         for m in reversed(final_messages):
             if m["role"] == "assistant" and m.get("content"):

@@ -73,8 +73,10 @@ class PermissionMode:
 
 
 # 只读工具：查询、检索、自反思、按需加载技能/记忆、Agent 自省（文档/工具/技能/模式），
-# 以及 Claude 风格内置工具中的只读项（Read/Glob/Grep、任务清单读写、交互提问）。
-# 写文件/命令/联网类内置工具（Write/Edit/Bash/WebFetch/WebSearch）默认走 ask 审批。
+# 以及 Claude 风格内置工具中的只读项（Read/Glob/Grep、任务清单读写、交互提问、
+# 规划模式切换、工具检索、LSP 查询、Cron 列表、Monitor）。
+# 写文件/命令/联网/编排类内置工具（Write/Edit/NotebookEdit/Bash/WebFetch/WebSearch/
+# Agent/Workflow/Artifact/Worktree/CronCreate 等）默认走 ask 审批。
 _READ_ONLY_TOOLS = [
     "knowledge_search", "crag_reflect", "query_order",
     "load_skill", "recall_memory",
@@ -83,8 +85,14 @@ _READ_ONLY_TOOLS = [
     "BashOutput", "KillShell",
     "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TodoWrite",
     "AskUserQuestion",
+    "EnterPlanMode", "ExitPlanMode", "ToolSearch", "LSP", "CronList", "Monitor",
 ]
-_WRITE_TOOLS = ["knowledge_ingest", "create_ticket", "Write", "Edit", "Bash"]
+_WRITE_TOOLS = [
+    "knowledge_ingest", "create_ticket",
+    "Write", "Edit", "NotebookEdit", "Bash",
+    "Agent", "Workflow", "Artifact",
+    "EnterWorktree", "ExitWorktree", "CronCreate", "CronDelete",
+]
 
 
 def is_read_only_tool(name: str) -> bool:
@@ -101,8 +109,8 @@ BUILTIN_MODES: dict[str, PermissionMode] = {
     ),
     "accept_edits": PermissionMode(
         name="accept_edits",
-        description="接受编辑模式：只读工具与 Write/Edit 自动放行，Bash/Web/MCP 等仍需审批",
-        allow=list(_READ_ONLY_TOOLS) + ["Write", "Edit"],
+        description="接受编辑模式：只读工具与 Write/Edit/NotebookEdit 自动放行，Bash/Web/MCP/编排等仍需审批",
+        allow=list(_READ_ONLY_TOOLS) + ["Write", "Edit", "NotebookEdit"],
         ask=["*"],
         deny=[],
     ),

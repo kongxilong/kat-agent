@@ -93,6 +93,9 @@ def _add_db_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--agent-profile", choices=["auto", "coding", "assistant", "customer_service"],
                         default=argparse.SUPPRESS,
                         help="Agent 角色：auto/coding/assistant/customer_service")
+    parser.add_argument("--sandbox", choices=["off", "workspace", "strict"],
+                        default=argparse.SUPPRESS,
+                        help="Bash 操作系统级沙箱模式：off/workspace/strict")
     parser.add_argument("--resume", default=argparse.SUPPRESS,
                         help="启动交互终端时直接续接指定 session（按综合会话目录解析）")
     parser.add_argument("--no-session-select", action="store_true", default=argparse.SUPPRESS,
@@ -136,6 +139,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--agent-profile", choices=["auto", "coding", "assistant", "customer_service"],
                    default=None,
                    help="Agent 角色：auto（默认：启用内置工具时用 coding）/ coding / assistant / customer_service")
+    p.add_argument("--sandbox", choices=["off", "workspace", "strict"], default=None,
+                   help="Bash 操作系统级沙箱模式：off（默认）/ workspace（仅可写工作目录与临时目录）/ strict（再禁网）")
     p.add_argument("--langsmith-mode", choices=["local", "self_hosted", "off"], default=None,
                    help="本地 LangSmith 追踪模式（默认 local，数据不出本机）")
     # 不带子命令时直接进入交互式多轮会话（类似 cli/cli.py）
@@ -321,6 +326,8 @@ def _cfg(args: argparse.Namespace) -> AgenticConfig:
             cfg.workspace = str(ws)
     if getattr(args, "agent_profile", None):
         cfg.agent_profile = args.agent_profile
+    if getattr(args, "sandbox", None):
+        cfg.sandbox_mode = args.sandbox
     if getattr(args, "langsmith_mode", None):
         cfg.langsmith.mode = args.langsmith_mode
         cfg.langsmith.enabled = args.langsmith_mode != "off"
@@ -955,6 +962,7 @@ _INTERACTIVE_HELP = """\
          /config            查看当前配置与会话标识
          /permissions       查看/切换权限模式与 allow/ask/deny 工具组
          /workspace [路径]   查看或切换文件/命令工具的工作目录
+         启动参数 --sandbox off|workspace|strict  控制 Bash 操作系统级沙箱
          /model [名称]      查看当前配置的可选模型，或切换当前会话模型
          /stat [--all]      查看当前 session 的模型与 token 消耗统计
   查询   /chat <问题>       等价于直接输入问题
@@ -1257,10 +1265,11 @@ def _completion_specs() -> dict[str, dict[str, Any]]:
     if _COMPLETION_SPECS_CACHE is not None:
         return _COMPLETION_SPECS_CACHE
     specs = _argparse_completion_specs()
-    # 所有命令的 --permission-mode 都补全模式名
+    # 所有命令的 --permission-mode / --sandbox 都补全可选值
     for spec in specs.values():
         choices = spec.setdefault("choices", {})
         choices.setdefault("--permission-mode", list(_PERMISSION_MODES))
+        choices.setdefault("--sandbox", ["off", "workspace", "strict"])
     perm = specs.setdefault("/permissions", {"options": [], "choices": {}})
     perm["subcommands"] = list(_PERMISSION_SUBCOMMANDS)
     perm["choices"]["mode"] = list(_PERMISSION_MODES)
@@ -1649,7 +1658,8 @@ def _interactive_loop(
         f"session={'续接' if resumed else '新建'} | "
         f"model={active_model_name(cfg)} | profile={cfg.resolved_agent_profile()} | "
         f"workspace={cfg.workspace or os.getcwd()} | "
-        f"permission_mode={cfg.permissions.mode} | langsmith={cfg.langsmith.mode} | "
+        f"permission_mode={cfg.permissions.mode} | sandbox={getattr(cfg, 'sandbox_mode', 'off')} | "
+        f"langsmith={cfg.langsmith.mode} | "
         f"log_dir={get_event_logger().log_dir}")
     say(_color("Ready. 直接输入问题进行多轮咨询，输入 /help 查看命令，exit 或 /exit 退出。", _Ansi.DIM))
 
@@ -1780,6 +1790,10 @@ def _interactive_loop(
                 "workspace": cfg.workspace or os.getcwd(),
                 "agent_profile": cfg.resolved_agent_profile(),
                 "builtin_tools_enabled": cfg.builtin_tools_enabled,
+                "sandbox_mode": getattr(cfg, "sandbox_mode", "off"),
+                "lsp_enabled": bool(getattr(cfg, "lsp_enabled", True)),
+                "artifacts_dir": getattr(cfg, "artifacts_dir", ""),
+                "token_window": cfg.token_window_for(active_model_name(cfg)),
                 "max_steps": cfg.max_steps,
                 "permissions": {
                     "allow": cfg.permissions.allow,

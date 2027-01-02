@@ -19,11 +19,11 @@ AGENTIC:
   tool_timeout: 30.0
   tool_retry_max: 3
   tool_retry_backoff: 0.5
-  # token 窗口与上下文压缩（可按模型覆盖）
-  token_window: 20000
+  # token 窗口与上下文压缩（可按模型覆盖；默认 token_window=128000）
+  token_window: 128000
   model_token_windows:
-    your-model: 20000
-    backup-model: 16000
+    your-model: 128000
+    backup-model: 64000
   context_recent_turns: 6
   context_preview_after_turns: 4
   context_tool_preview_chars: 2000

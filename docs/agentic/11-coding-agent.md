@@ -26,10 +26,13 @@ AGENTIC:
   agent_profile: auto             # auto(默认) / coding / assistant / customer_service
   workspace: /path/to/project     # 文件/命令工具工作根目录；留空用进程当前目录
   max_steps: 24                   # ReAct 最大 LLM 轮次（每个工具结果算一轮）
-  token_window: 20000             # 编码场景建议按模型调大（如 100000+）
+  token_window: 128000            # 默认 128000，可按模型窗口调小/调大（model_token_windows 可按模型覆盖）
+  sandbox_mode: off               # Bash OS 沙箱：off / workspace / strict（见 12 文档）
+  lsp_enabled: true               # LSP 语言服务器（定义/引用/悬浮/符号）
+  artifacts_dir: artifacts        # Artifact 产物目录（默认 ~/.kat/artifacts）
   permissions:
     enabled: true
-    mode: accept_edits            # 编码推荐：Read/Write/Edit 放行，Bash/Web 审批
+    mode: accept_edits            # 编码推荐：Read/Write/Edit/NotebookEdit 放行，Bash/Web 审批
 ```
 
 - `agent_profile: auto`：启用内置工具时解析为 `coding`，关闭内置工具时解析为 `customer_service`。也可用环境变量 `KAT_AGENTIC_AGENT_PROFILE` 或启动参数 `--agent-profile` 指定。
@@ -77,27 +80,36 @@ AGENTIC:
 
 | 场景 | 推荐模式 | 说明 |
 |---|---|---|
-| 交互编码（默认） | `accept_edits` | Read/Write/Edit/任务族/AskUserQuestion/BashOutput/KillShell 自动放行；`Bash`、`WebFetch`、`WebSearch`、MCP 与自定义工具需审批 |
+| 交互编码（默认） | `accept_edits` | Read/Write/Edit/NotebookEdit/任务族/AskUserQuestion/BashOutput/KillShell 与只读扩展工具（ToolSearch/LSP/EnterPlanMode/ExitPlanMode/CronList/Monitor）自动放行；`Bash`、`Agent`、`Workflow`、`Artifact`、`EnterWorktree`/`ExitWorktree`、`CronCreate`/`CronDelete`、`WebFetch`、`WebSearch`、MCP 与自定义工具需审批 |
 | 保守审查 | `default` | 仅只读工具放行，每次 Write/Edit/Bash 都要确认 |
 | 只看方案 | `plan` | 只读规划，写操作直接拒绝 |
 | 全自动（无人值守 / 沙箱内） | `auto` | 全部放行，可用 `deny` 精确禁止危险工具 |
 
-## 8. 与 Claude Code 仍存在的差距
+## 8. 与 Claude Code 的差距现状
 
-以下能力尚未迁移（不影响基础写代码/建工程，但属于 Claude Code 的进阶体验）：
+0.1.0.26 已补齐上一版列出的全部剩余差距（详见 [12 · 扩展内置工具与编排能力](12-advanced-tools.md)）：
 
-- `Agent`（子代理并行探索/执行）、`EnterPlanMode` / `ExitPlanMode` 专门规划模式（可用 `plan` 权限模式近似）；
-- `ToolSearch`（大量工具时的延迟加载）、`NotebookEdit`、`LSP`（诊断/跳转）、图片读取（多模态）；
-- `EnterWorktree`、`Cron*`、`Monitor`、`Workflow`、`Artifact` 等平台编排能力；
-- OS 级命令沙箱：`Bash` 仍以当前用户权限执行，依赖权限审批而非容器/沙箱隔离；生产无人值守建议在容器内运行并配合 `deny` 规则；
-- 工具输出 / 上下文的固定 token 预算偏保守（`token_window` 默认 20000），长会话编码建议按模型窗口调大。
+| 上一版差距 | 0.1.0.26 补齐情况 |
+|---|---|
+| `Agent` 子代理 / 规划模式 | `Agent`（`general-purpose` / `explore` / `plan`，不可递归、独立上下文）；`EnterPlanMode` / `ExitPlanMode` 配合 `plan` 权限模式与审批通道 |
+| `ToolSearch` / `NotebookEdit` / `LSP` / 图片读取 | 全部内置：工具检索；`.ipynb` 编辑；stdio 语言服务器（定义/引用/悬浮/符号/实现/调用层级）；`Read` 图片多模态注入（历史脱敏为 `[image]`） |
+| Worktree / Cron / Monitor / Workflow / Artifact | `EnterWorktree` / `ExitWorktree`、进程内 `Cron*`、`Monitor`、内联 DAG `Workflow`、本地 `Artifact` 发布 |
+| Bash 无 OS 级沙箱 | `AGENTIC.sandbox_mode: off / workspace / strict`（macOS `sandbox-exec`、Linux `bwrap`，不可用时明确报错不静默降级） |
+| `token_window` 默认偏保守 | 默认 20000 → **128000**，仍可按模型用 `model_token_windows` / `LLM.token_window` 覆盖 |
+
+仍存在的边界：
+
+- computer use / browser use 与云端托管工具（web search server tool、code execution、advisor 等）未迁移；
+- `Workflow` / `Cron` 为进程内实现（不跨重启持久化调度），`Artifact` 为本地文件产物（无托管发布）；
+- 多模态仅支持本地图片文件读取，需要所选模型支持视觉输入；
+- Bash 沙箱限制的是命令子进程的写入与网络，文件工具仍受 workspace 解析与权限审批约束；无人值守生产环境仍建议容器化运行并配合 `deny` 规则。
 
 ## 9. 验证
 
 ```bash
-# 离线单测（编码能力 11 项 + 内置工具/权限/运行时相关）
+# 离线单测（编码能力 + 扩展工具 + 内置工具/权限/运行时相关）
 KAT_AGENTIC_LLM_FALLBACK_MODEL='{}' KAT_AGENTIC_BASE_URL="" KAT_AGENTIC_API_KEY="" KAT_AGENTIC_MODEL="" \
-  .venv/bin/python -m pytest -o addopts="" tests/test_coding_capability.py tests/test_builtin_tools.py tests/test_permissions.py -q
+  .venv/bin/python -m pytest -o addopts="" tests/test_coding_capability.py tests/test_advanced_tools.py tests/test_builtin_tools.py tests/test_permissions.py -q
 
 # 交互体验（在目标项目目录内启动）
 .venv/bin/python -m src.agentic.cli repl --workspace . --agent-profile coding --permission-mode accept_edits
@@ -107,3 +119,4 @@ KAT_AGENTIC_LLM_FALLBACK_MODEL='{}' KAT_AGENTIC_BASE_URL="" KAT_AGENTIC_API_KEY=
 
 `tests/test_coding_capability.py` 覆盖：角色解析与编码提示词、环境块注入条件、跨轮工具轨迹、新进程回落到调用方历史、
 后台 Bash 输出/等待/过滤/终止、只读权限、`accept_edits` 模式、工作目录切换、编码角色与副作用工具不写缓存。
+`tests/test_advanced_tools.py` 覆盖扩展与编排能力（子代理、规划模式、LSP、多模态、Worktree、Cron、Monitor、Workflow、Artifact、沙箱、`token_window` 默认值）。

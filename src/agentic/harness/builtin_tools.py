@@ -3,26 +3,33 @@
 """Claude Code 风格内置工具（对齐 Claude 内置工具能力）。
 
 覆盖范围：
-- 文件与代码：``Read`` / ``Write`` / ``Edit`` / ``Glob`` / ``Grep``
-- 命令执行：``Bash``
+- 文件与代码：``Read``（含图片多模态读取） / ``Write`` / ``Edit`` / ``Glob`` / ``Grep`` /
+  ``NotebookEdit`` / ``LSP``
+- 命令执行：``Bash``（可选操作系统级沙箱）/ ``BashOutput`` / ``KillShell`` / ``Monitor``
 - 联网：``WebFetch`` / ``WebSearch``
 - 任务清单：``TaskCreate`` / ``TaskGet`` / ``TaskList`` / ``TaskUpdate``（含 ``TodoWrite`` 兼容）
 - 交互提问：``AskUserQuestion``
+- 编排与规划：``Agent``（子代理）/ ``EnterPlanMode`` / ``ExitPlanMode`` / ``ToolSearch`` /
+  ``Workflow`` / ``Artifact`` / ``EnterWorktree`` / ``ExitWorktree`` /
+  ``CronCreate`` / ``CronDelete`` / ``CronList``
 
 约定：
 - 文件类工具以 ``workspace`` 为工作根目录（默认进程当前目录，可用
   ``cfg.workspace`` / ``KAT_AGENTIC_WORKSPACE`` 覆盖），支持相对路径与绝对路径；
 - 工具错误统一返回 ``Error: ...`` 文本（不抛异常），避免触发 ToolRegistry 的重试；
-- 通过 ``Read`` 读过的文件会记录在工具集状态中，``Edit`` 与覆盖已有文件的 ``Write``
-  需要先 ``Read``（对齐 Claude Code 的 read-before-edit 约束）；
+- 通过 ``Read`` 读过的文件会记录在工具集状态中，``Edit`` / ``NotebookEdit`` 与覆盖已有文件的
+  ``Write`` 需要先 ``Read``（对齐 Claude Code 的 read-before-edit 约束）；
 - 任务清单在本工具集实例内共享，``TodoWrite`` 与 ``TaskCreate/Get/List/Update`` 共用同一份数据；
 - 只读工具名见 ``BUILTIN_READ_ONLY_TOOLS``，权限层默认自动放行；写文件 / 执行命令 /
-  联网工具默认需审批（与 Claude Code 权限模型一致）。
+  联网工具默认需审批（与 Claude Code 权限模型一致）；
+- 扩展编排工具（Agent / 规划模式 / Worktree / Cron / Monitor / Workflow / Artifact / LSP /
+  NotebookEdit / ToolSearch）在 ``advanced_tools.py`` 中实现，由 ``register_builtin_tools`` 一并注册。
 """
 
 from __future__ import annotations
 
 import atexit
+import contextvars
 import fnmatch
 import glob as _globlib
 import json
@@ -41,40 +48,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..prompts import prompt_loader
-
-BUILTIN_TOOL_NAMES: tuple[str, ...] = (
-    "Read",
-    "Write",
-    "Edit",
-    "Glob",
-    "Grep",
-    "Bash",
-    "BashOutput",
-    "KillShell",
-    "WebFetch",
-    "WebSearch",
-    "TaskCreate",
-    "TaskGet",
-    "TaskList",
-    "TaskUpdate",
-    "TodoWrite",
-    "AskUserQuestion",
+from .builtin_names import (
+    ADVANCED_TOOL_NAMES,
+    BASE_TOOL_NAMES,
+    BUILTIN_READ_ONLY_TOOLS,
+    BUILTIN_TOOL_NAMES,
 )
-
-# 只读/无文件副作用的工具：权限层默认自动放行（对齐 Claude Code 权限表）
-BUILTIN_READ_ONLY_TOOLS: tuple[str, ...] = (
-    "Read",
-    "Glob",
-    "Grep",
-    "BashOutput",
-    "KillShell",
-    "TaskCreate",
-    "TaskGet",
-    "TaskList",
-    "TaskUpdate",
-    "TodoWrite",
-    "AskUserQuestion",
-)
+from .sandbox import build_sandbox_command
 
 _SKIP_DIRS = {
     ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "env",
@@ -106,6 +86,11 @@ _TYPE_GLOBS: dict[str, list[str]] = {
 _MAX_GREP_FILE_BYTES = 2_000_000
 _MAX_FETCH_BYTES = 2_000_000
 _MAX_OUTPUT_DEFAULT = 30_000
+_MAX_IMAGE_BYTES = 5_000_000
+_IMAGE_MIME: dict[str, str] = {
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+}
 
 
 @dataclass
@@ -224,6 +209,13 @@ class TaskStore:
             return created, "replaced"
 
 
+# 子代理嵌套深度：ContextVar 会随 ToolRegistry 的 copy_context() 传入超时隔离线程，
+# 避免"每次工具调用都在新线程里、threading.local 读不到外层深度"导致递归保护失效。
+_SUBAGENT_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "kat_subagent_depth", default=0
+)
+
+
 @dataclass
 class _BuiltinState:
     workspace: Path
@@ -245,6 +237,24 @@ class _BuiltinState:
     shell_seq: int = 0
     shells_lock: threading.Lock = field(default_factory=threading.Lock)
     atexit_registered: bool = False
+    # --- 扩展能力（0.1.0.26）---
+    # Bash 操作系统级沙箱模式：off / workspace / strict
+    sandbox_mode: str = "off"
+    # Read 图片的待注入队列：[(path, mime, base64)]，由 Runtime 在工具轮后转成 image_url 消息
+    pending_images: list[dict[str, str]] = field(default_factory=list)
+    images_lock: threading.Lock = field(default_factory=threading.Lock)
+    # 外部注入回调（由 Pipeline / 调用方装配）
+    tool_provider: Callable[[], list[dict[str, Any]]] | None = None
+    tool_runner: Callable[[str, dict[str, Any]], str] | None = None
+    subagent_runner: Callable[[str, str, int | None], str] | None = None
+    plan_controller: Any = None
+    lsp: Any = None
+    cron_store: Any = None
+    artifacts_dir: Path | None = None
+    on_workspace_change: Callable[[Path], None] | None = None
+    worktree_prev: dict[str, str] | None = None
+    # 子代理嵌套深度（ContextVar，可随 copy_context 传入超时隔离线程），上限见 max_subagent_depth
+    max_subagent_depth: int = 1
 
     def mark_read(self, path: Path) -> None:
         with self.lock:
@@ -254,12 +264,63 @@ class _BuiltinState:
         with self.lock:
             return str(path) in self.read_files
 
+    def add_image(self, path: Path, mime: str, raw: bytes) -> None:
+        """记录一张待注入给模型的图片（base64 编码，最多保留最近 4 张）。"""
+        import base64
+
+        item = {
+            "path": str(path),
+            "mime": mime,
+            "data": base64.b64encode(raw).decode("ascii"),
+            "bytes": str(len(raw)),
+        }
+        with self.images_lock:
+            self.pending_images.append(item)
+            if len(self.pending_images) > 4:
+                self.pending_images = self.pending_images[-4:]
+
+    def pop_images(self) -> list[dict[str, str]]:
+        with self.images_lock:
+            items = list(self.pending_images)
+            self.pending_images.clear()
+            return items
+
+    def enter_subagent(self) -> bool:
+        depth = _SUBAGENT_DEPTH.get()
+        if depth >= self.max_subagent_depth:
+            return False
+        _SUBAGENT_DEPTH.set(depth + 1)
+        return True
+
+    def leave_subagent(self) -> None:
+        _SUBAGENT_DEPTH.set(max(0, _SUBAGENT_DEPTH.get() - 1))
+
     def close_shells(self) -> None:
         """终止全部后台 Shell 进程（Pipeline.close / atexit 兜底）。"""
         with self.shells_lock:
             shells = list(self.shells.values())
         for shell in shells:
             _terminate_shell(shell)
+
+    def close_all(self) -> None:
+        """清理后台 Shell、LSP 语言服务器与 Cron 调度线程。"""
+        self.close_shells()
+        lsp = self.lsp
+        if lsp is not None:
+            try:
+                closer = getattr(lsp, "close", None)
+                if callable(closer):
+                    closer()
+            except Exception:  # noqa: BLE001
+                pass
+        cron = self.cron_store
+        if cron is not None:
+            try:
+                stopper = getattr(cron, "stop", None)
+                if callable(stopper):
+                    stopper()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 class _BgShell:
@@ -514,6 +575,20 @@ def _tool_read(state: _BuiltinState, file_path: Any = "", offset: Any = None,
         raw = path.read_bytes()
     except OSError as exc:
         return f"Error: cannot read {path}: {exc}"
+    mime = _IMAGE_MIME.get(path.suffix.lower())
+    if mime:
+        if not raw:
+            return f"Error: image file is empty: {path}"
+        if len(raw) > _MAX_IMAGE_BYTES:
+            return (
+                f"Error: image file too large ({len(raw)} bytes; limit {_MAX_IMAGE_BYTES}); "
+                "resize or crop the image first."
+            )
+        state.add_image(path, mime, raw)
+        return (
+            f"Image file: {path}\nMedia type: {mime}\nSize: {len(raw)} bytes\n"
+            "[Image content is attached to the next user message for visual inspection.]"
+        )
     if b"\x00" in raw[:8192]:
         return f"Error: {path} appears to be a binary file and cannot be read as text."
     text = raw.decode("utf-8", errors="replace")
@@ -831,12 +906,25 @@ def _tool_grep(state: _BuiltinState, pattern: Any = "", path: Any = None, glob: 
 # Bash
 # ---------------------------------------------------------------------------
 
+def _bash_argv(state: _BuiltinState, cmd: str) -> tuple[list[str], str]:
+    """构造 Bash 启动参数；按 sandbox_mode 包装操作系统级沙箱，返回 (argv, 沙箱说明)。"""
+    argv = ["/bin/bash", "-c", cmd]
+    mode = str(getattr(state, "sandbox_mode", "off") or "off")
+    if mode == "off":
+        return argv, ""
+    wrapped, note = build_sandbox_command(argv, state.workspace, mode)
+    if wrapped is None:
+        return argv, note
+    return wrapped, note
+
+
 def _start_background_bash(state: _BuiltinState, cmd: str) -> str:
     env = dict(os.environ)
     env["KAT_AGENTIC_WORKSPACE"] = str(state.workspace)
+    argv, sandbox_note = _bash_argv(state, cmd)
     try:
         proc = subprocess.Popen(
-            ["/bin/bash", "-c", cmd],
+            argv,
             cwd=str(state.workspace),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -852,10 +940,12 @@ def _start_background_bash(state: _BuiltinState, cmd: str) -> str:
         shell_id = f"bash_{state.shell_seq}"
         state.shells[shell_id] = _BgShell(shell_id, cmd, proc)
         if not state.atexit_registered:
-            atexit.register(state.close_shells)
+            atexit.register(state.close_all)
             state.atexit_registered = True
+    note = f"Sandbox: {sandbox_note}\n" if sandbox_note else ""
     return (
         f"Command running in background with ID: {shell_id}\n"
+        f"{note}"
         "Use BashOutput to read its output (block=true waits for new output) and "
         "KillShell to stop it."
     )
@@ -872,9 +962,10 @@ def _tool_bash(state: _BuiltinState, command: Any = "", timeout: Any = None,
     timeout_s = max(0.1, min(float(timeout_ms) / 1000.0, 600.0))
     env = dict(os.environ)
     env["KAT_AGENTIC_WORKSPACE"] = str(state.workspace)
+    argv, sandbox_note = _bash_argv(state, cmd)
     try:
         proc = subprocess.run(
-            ["/bin/bash", "-c", cmd],
+            argv,
             cwd=str(state.workspace),
             capture_output=True,
             text=True,
@@ -886,8 +977,10 @@ def _tool_bash(state: _BuiltinState, command: Any = "", timeout: Any = None,
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
         err = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
+        note = f"Sandbox: {sandbox_note}\n" if sandbox_note else ""
         return (
             f"Error: Command timed out after {timeout_s:g}s.\n"
+            f"{note}"
             f"Stdout:\n{_clip(out, state.max_bash_output_chars) or '(empty)'}\n"
             f"Stderr:\n{_clip(err, state.max_bash_output_chars) or '(empty)'}"
         )
@@ -896,6 +989,8 @@ def _tool_bash(state: _BuiltinState, command: Any = "", timeout: Any = None,
     stdout = _clip(proc.stdout or "", state.max_bash_output_chars)
     stderr = _clip(proc.stderr or "", state.max_bash_output_chars)
     parts = [f"Exit code: {proc.returncode}"]
+    if sandbox_note:
+        parts.append(f"Sandbox: {sandbox_note}")
     if stdout.strip():
         parts.append(f"Stdout:\n{stdout}")
     if stderr.strip():
@@ -1723,19 +1818,23 @@ _TOOL_META: dict[str, tuple[str, list[str]]] = {
 
 
 def set_builtin_workspace(registry: Any, workspace: str | Path) -> str:
-    """切换内置工具的 workspace（文件工具与 Bash 立即生效）。"""
+    """切换内置工具的 workspace（文件工具 / Bash / LSP 立即生效）。"""
     state = getattr(registry, "_builtin_state", None)
     target = Path(workspace).expanduser().resolve()
     if state is not None:
         state.workspace = target
+        lsp = getattr(state, "lsp", None)
+        setter = getattr(lsp, "set_workspace", None)
+        if callable(setter):
+            setter(target)
     return str(target)
 
 
 def close_builtin_tools(registry: Any) -> None:
-    """清理内置工具持有的后台 Shell 进程。"""
+    """清理内置工具持有的后台 Shell、LSP 语言服务器与 Cron 调度线程。"""
     state = getattr(registry, "_builtin_state", None)
     if state is not None:
-        state.close_shells()
+        state.close_all()
 
 
 def register_builtin_tools(
@@ -1749,6 +1848,19 @@ def register_builtin_tools(
     fetcher: Callable[[str, float], Any] | None = None,
     searcher: Callable[[str, int], list[dict[str, Any]]] | None = None,
     read_only_names: tuple[str, ...] | None = None,
+    sandbox_mode: str | None = None,
+    artifacts_dir: str | Path | None = None,
+    lsp_servers: dict[str, list[str]] | None = None,
+    lsp_enabled: bool | None = None,
+    lsp_client_factory: Callable[[list[str], Path], Any] | None = None,
+    cron_runner: Callable[[Any], str] | None = None,
+    cron_tick_interval: float = 15.0,
+    subagent_runner: Callable[[str, str, int | None], str] | None = None,
+    tool_runner: Callable[[str, dict[str, Any]], str] | None = None,
+    tool_provider: Callable[[], list[dict[str, Any]]] | None = None,
+    plan_controller: Any = None,
+    on_workspace_change: Callable[[Path], None] | None = None,
+    register_advanced: bool = True,
 ) -> list[str]:
     """注册 Claude 风格内置工具，返回已注册工具名列表。
 
@@ -1756,15 +1868,57 @@ def register_builtin_tools(
     - ``llm`` / ``summarize``：WebFetch 的页面提取模型（可选，未提供时返回正文）；
     - ``ask_user``：AskUserQuestion 的交互回调 ``(questions) -> {question: answer}``；
     - ``fetcher``：WebFetch 抓取函数 ``(url, timeout) -> FetchedPage``，默认 urllib；
-    - ``searcher``：WebSearch 搜索函数 ``(query, limit) -> [{title, url, snippet}]``，默认 DuckDuckGo HTML。
+    - ``searcher``：WebSearch 搜索函数 ``(query, limit) -> [{title, url, snippet}]``，默认 DuckDuckGo HTML；
+    - ``sandbox_mode``：Bash 沙箱模式（缺省取 ``cfg.sandbox_mode``）；
+    - ``artifacts_dir`` / ``lsp_servers`` / ``lsp_enabled`` / ``lsp_client_factory``：
+      Artifact 目录与 LSP 语言服务器配置（缺省取 cfg 对应字段）；
+    - ``cron_runner(job) -> str``：Cron 到期任务执行回调（未提供时只登记不触发）；
+    - ``subagent_runner(prompt, subagent_type, max_steps) -> str``：Agent 子代理执行回调；
+    - ``tool_runner(name, arguments) -> str``：Workflow 工具步骤执行回调（应做权限校验）；
+    - ``tool_provider() -> list[schema]``：ToolSearch 可检索的工具 schema 列表；
+    - ``plan_controller``：规划模式控制器（EnterPlanMode / ExitPlanMode）；
+    - ``on_workspace_change(path)``：EnterWorktree / ExitWorktree 切换工作目录后的同步回调。
     """
     if workspace is None and cfg is not None:
         workspace = getattr(cfg, "workspace", "") or None
+    if sandbox_mode is None:
+        sandbox_mode = str(getattr(cfg, "sandbox_mode", "off") or "off")
+    if artifacts_dir is None and cfg is not None:
+        artifacts_dir = getattr(cfg, "artifacts_dir", "") or None
+    if lsp_servers is None and cfg is not None:
+        lsp_servers = getattr(cfg, "lsp_servers", None) or {}
+    if lsp_enabled is None and cfg is not None:
+        lsp_enabled = bool(getattr(cfg, "lsp_enabled", True))
+    artifacts_path = Path(artifacts_dir).expanduser().resolve() if artifacts_dir else None
+    lsp_manager = None
+    if lsp_enabled:
+        from .lsp_client import LspManager
+
+        lsp_manager = LspManager(
+            _workspace_root(workspace),
+            servers=lsp_servers,
+            enabled=bool(lsp_enabled),
+            client_factory=lsp_client_factory,
+        )
+    cron_store = None
+    from .scheduler import CronStore
+
+    cron_store = CronStore(cron_runner, tick_interval=cron_tick_interval)
     state = _BuiltinState(
         workspace=_workspace_root(workspace),
         ask_user=ask_user,
         fetcher=fetcher,
         searcher=searcher,
+        sandbox_mode=str(sandbox_mode),
+        pending_images=[],
+        tool_provider=tool_provider,
+        tool_runner=tool_runner,
+        subagent_runner=subagent_runner,
+        plan_controller=plan_controller,
+        lsp=lsp_manager,
+        cron_store=cron_store,
+        artifacts_dir=artifacts_path,
+        on_workspace_change=on_workspace_change,
     )
     if summarize is None and llm is not None:
         def _default_summarize(prompt: str, content: str) -> str:
@@ -1813,7 +1967,7 @@ def register_builtin_tools(
         registry.close_builtin_tools = lambda: close_builtin_tools(registry)
 
     registered: list[str] = []
-    for name in BUILTIN_TOOL_NAMES:
+    for name in BASE_TOOL_NAMES:
         handler = handlers[name]
 
         def _make(fn: Callable[..., str]):
@@ -1831,4 +1985,8 @@ def register_builtin_tools(
             timeout=tool_timeouts.get(name, 0.0),
         )
         registered.append(name)
+    if register_advanced:
+        from .advanced_tools import register_advanced_tools
+
+        registered.extend(register_advanced_tools(registry, state))
     return registered
