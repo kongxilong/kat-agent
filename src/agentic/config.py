@@ -30,8 +30,10 @@ LLM 容错与上下文窗口：
   AGENTIC.kat_md_enabled / kat_md_path 控制工作目录 KAT.md 的项目指令注入
   （对齐 Claude Code 的 CLAUDE.md，作为 system prompt 之后的第一条 user 消息）；
   AGENTIC.builtin_tools_enabled / workspace 控制 Claude 风格内置工具
-  （Read/Write/Edit/Glob/Grep/Bash/WebFetch/WebSearch/任务族/AskUserQuestion）
-  是否注册，以及文件/命令工具的工作根目录（默认当前进程目录，KAT_AGENTIC_WORKSPACE 可覆盖）。
+  （Read/Write/Edit/Glob/Grep/Bash/BashOutput/KillShell/WebFetch/WebSearch/任务族/AskUserQuestion）
+  是否注册，以及文件/命令工具的工作根目录（默认当前进程目录，KAT_AGENTIC_WORKSPACE 可覆盖）；
+  AGENTIC.agent_profile 选择 System Prompt 角色：auto（默认：启用内置工具时用 coding，
+  否则 customer_service）/ coding / assistant / customer_service（KAT_AGENTIC_AGENT_PROFILE 可覆盖）。
 """
 
 from __future__ import annotations
@@ -184,6 +186,19 @@ class LLMConfig:
         return [c for c in out if c.enabled]
 
 
+VALID_AGENT_PROFILES = ("auto", "coding", "assistant", "customer_service")
+_PROFILE_PROMPT_NAMES = {
+    "coding": "system_coding",
+    "assistant": "system_assistant",
+    "customer_service": "system_customer_service",
+}
+
+
+def _normalize_agent_profile(value: Any) -> str:
+    profile = str(value or "auto").strip().lower() or "auto"
+    return profile if profile in VALID_AGENT_PROFILES else "auto"
+
+
 @dataclass
 class AgenticConfig:
     # 单 SQLite 文件，同时模拟 Redis（KV/TTL/语义缓存）与 MySQL（业务表）
@@ -199,9 +214,11 @@ class AgenticConfig:
     # Claude 风格内置工具（Read/Write/Edit/Glob/Grep/Bash/WebFetch/WebSearch/任务族/AskUserQuestion）
     builtin_tools_enabled: bool = True
     workspace: str = ""  # 文件与命令工具的工作根目录；留空使用进程当前工作目录
+    # Agent 角色：auto / coding / assistant / customer_service
+    agent_profile: str = "auto"
 
     # Harness
-    max_steps: int = 8
+    max_steps: int = 24
     top_k_skills: int = 3  # 兼容保留：渐进式披露后技能目录全量展示，正文由 load_skill 按需加载
     top_k_memories: int = 5
     tool_retry_max: int = 3
@@ -269,6 +286,17 @@ class AgenticConfig:
             self.llm.fallback_model = self.fallback_model
         elif not self.fallback_model and self.llm.fallback_model:
             self.fallback_model = self.llm.fallback_model
+
+    def resolved_agent_profile(self) -> str:
+        """解析实际使用的 Agent 角色：auto 在启用内置工具时选 coding，否则客服。"""
+        profile = _normalize_agent_profile(self.agent_profile)
+        if profile == "auto":
+            return "coding" if self.builtin_tools_enabled else "customer_service"
+        return profile
+
+    def profile_prompt_name(self) -> str:
+        """当前角色对应的 System Prompt 模板名。"""
+        return _PROFILE_PROMPT_NAMES.get(self.resolved_agent_profile(), "system_assistant")
 
     def token_window_for(self, model_name: str = "") -> int:
         """按模型名解析 token 窗口：模型级配置 > LLM 级 > 全局默认。"""
@@ -372,9 +400,12 @@ class AgenticConfig:
                 "KAT_AGENTIC_BUILTIN_TOOLS_ENABLED", section.get("builtin_tools_enabled", True)
             ),
             workspace=str(g("workspace", "")),
+            agent_profile=_normalize_agent_profile(
+                os.environ.get("KAT_AGENTIC_AGENT_PROFILE") or section.get("agent_profile", "auto")
+            ),
             embed_model=str(g("embed_model", "BAAI/bge-small-zh-v1.5")),
             embed_dim=_env_int("KAT_AGENTIC_EMBED_DIM", section.get("embed_dim", 512)),
-            max_steps=_env_int("KAT_AGENTIC_MAX_STEPS", section.get("max_steps", 8)),
+            max_steps=_env_int("KAT_AGENTIC_MAX_STEPS", section.get("max_steps", 24)),
             top_k_skills=_env_int("KAT_AGENTIC_TOP_K_SKILLS", section.get("top_k_skills", 3)),
             top_k_memories=_env_int("KAT_AGENTIC_TOP_K_MEMORIES", section.get("top_k_memories", 5)),
             tool_retry_max=_env_int("KAT_AGENTIC_TOOL_RETRY_MAX", section.get("tool_retry_max", 3)),

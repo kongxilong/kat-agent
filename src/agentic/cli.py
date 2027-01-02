@@ -87,7 +87,12 @@ def _add_db_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--log-level", default=argparse.SUPPRESS, help="运行日志级别")
     parser.add_argument("--log-dir", default=argparse.SUPPRESS, help="运行日志目录")
     parser.add_argument("--permission-mode", default=argparse.SUPPRESS,
-                        help="权限模式（default/auto/plan/ask/deny）")
+                        help="权限模式（default/auto/accept_edits/plan/ask/deny）")
+    parser.add_argument("--workspace", default=argparse.SUPPRESS,
+                        help="文件/命令工具的工作目录（覆盖 AGENTIC.workspace）")
+    parser.add_argument("--agent-profile", choices=["auto", "coding", "assistant", "customer_service"],
+                        default=argparse.SUPPRESS,
+                        help="Agent 角色：auto/coding/assistant/customer_service")
     parser.add_argument("--resume", default=argparse.SUPPRESS,
                         help="启动交互终端时直接续接指定 session（按综合会话目录解析）")
     parser.add_argument("--no-session-select", action="store_true", default=argparse.SUPPRESS,
@@ -125,7 +130,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-stream", action="store_true",
                    help="关闭 LLM token 级流式输出（等待完整响应后一次性打印）")
     p.add_argument("--permission-mode", default=None,
-                   help="工具权限模式（default/auto/plan/ask/deny，可在终端用 /permissions 切换）")
+                   help="工具权限模式（default/auto/accept_edits/plan/ask/deny，可在终端用 /permissions 切换）")
+    p.add_argument("--workspace", default=None,
+                   help="文件/命令工具的工作目录（默认使用 AGENTIC.workspace 或进程当前目录，可在终端用 /workspace 切换）")
+    p.add_argument("--agent-profile", choices=["auto", "coding", "assistant", "customer_service"],
+                   default=None,
+                   help="Agent 角色：auto（默认：启用内置工具时用 coding）/ coding / assistant / customer_service")
     p.add_argument("--langsmith-mode", choices=["local", "self_hosted", "off"], default=None,
                    help="本地 LangSmith 追踪模式（默认 local，数据不出本机）")
     # 不带子命令时直接进入交互式多轮会话（类似 cli/cli.py）
@@ -303,6 +313,14 @@ def _cfg(args: argparse.Namespace) -> AgenticConfig:
             cfg.permissions.set_mode(args.permission_mode)
         except ValueError as exc:
             print(_color(f"[权限模式] {exc}", _Ansi.YELLOW))
+    if getattr(args, "workspace", None):
+        ws = Path(args.workspace).expanduser().resolve()
+        if not ws.is_dir():
+            print(_color(f"[workspace] 目录不存在: {ws}", _Ansi.YELLOW))
+        else:
+            cfg.workspace = str(ws)
+    if getattr(args, "agent_profile", None):
+        cfg.agent_profile = args.agent_profile
     if getattr(args, "langsmith_mode", None):
         cfg.langsmith.mode = args.langsmith_mode
         cfg.langsmith.enabled = args.langsmith_mode != "off"
@@ -936,6 +954,7 @@ _INTERACTIVE_HELP = """\
          /new               开启全新会话
          /config            查看当前配置与会话标识
          /permissions       查看/切换权限模式与 allow/ask/deny 工具组
+         /workspace [路径]   查看或切换文件/命令工具的工作目录
          /model [名称]      查看当前配置的可选模型，或切换当前会话模型
          /stat [--all]      查看当前 session 的模型与 token 消耗统计
   查询   /chat <问题>       等价于直接输入问题
@@ -1194,7 +1213,7 @@ def _is_libedit(readline_module: Any) -> bool:
 
 _COMPLETION_SPECS_CACHE: dict[str, Any] | None = None
 _PERMISSION_SUBCOMMANDS = ("show", "list", "mode", "allow", "ask", "deny", "remove", "reset", "test")
-_PERMISSION_MODES = ("default", "auto", "plan", "ask", "deny")
+_PERMISSION_MODES = ("default", "accept_edits", "auto", "plan", "ask", "deny")
 _LOG_EVENT_NAMES = (
     "query_received", "route_decision", "cache_hit", "memory_context",
     "agent_input", "llm_decision", "llm_call", "tool_batch_start", "tool_batch_end",
@@ -1381,7 +1400,7 @@ def _init_input_support() -> None:
             pass
         names = sorted({"/" + c for c in COMMANDS} | {
             "/help", "/exit", "/quit", "/new", "/session", "/sessions", "/switch",
-            "/config", "/permissions", "/model", "/stat", "/traces", "/chat", "/repl",
+            "/config", "/permissions", "/workspace", "/model", "/stat", "/traces", "/chat", "/repl",
         })
 
         readline.set_completer(_build_completer(names, readline, _completion_specs()))
@@ -1628,7 +1647,8 @@ def _interactive_loop(
     say(_color("您好，欢迎使用Kat Agent RAG ^_^", _Ansi.CYAN))
     say(f"session_id={sid} | conversation_id={conv} | user_id={uid} | "
         f"session={'续接' if resumed else '新建'} | "
-        f"model={active_model_name(cfg)} | "
+        f"model={active_model_name(cfg)} | profile={cfg.resolved_agent_profile()} | "
+        f"workspace={cfg.workspace or os.getcwd()} | "
         f"permission_mode={cfg.permissions.mode} | langsmith={cfg.langsmith.mode} | "
         f"log_dir={get_event_logger().log_dir}")
     say(_color("Ready. 直接输入问题进行多轮咨询，输入 /help 查看命令，exit 或 /exit 退出。", _Ansi.DIM))
@@ -1757,6 +1777,10 @@ def _interactive_loop(
                 "session_log_dir": str(get_event_logger().log_dir),
                 "log_enabled": cfg.log_enabled,
                 "permission_mode": cfg.permissions.mode,
+                "workspace": cfg.workspace or os.getcwd(),
+                "agent_profile": cfg.resolved_agent_profile(),
+                "builtin_tools_enabled": cfg.builtin_tools_enabled,
+                "max_steps": cfg.max_steps,
                 "permissions": {
                     "allow": cfg.permissions.allow,
                     "ask": cfg.permissions.ask,
@@ -1780,6 +1804,25 @@ def _interactive_loop(
                     _print_mcp_summary(cfg, summary, say)
                 continue
             _run_slash_command(cfg, tokens, say)
+            continue
+        if cmd == "workspace":
+            if len(tokens) > 1:
+                target = tokens[1]
+                try:
+                    if pipe is not None and hasattr(pipe, "set_workspace"):
+                        resolved = pipe.set_workspace(target)
+                    else:
+                        rp = Path(target).expanduser().resolve()
+                        if not rp.is_dir():
+                            raise ValueError(f"工作目录不存在或不是目录: {rp}")
+                        cfg.workspace = str(rp)
+                        resolved = str(rp)
+                except Exception as exc:  # noqa: BLE001 - 终端命令错误可读提示
+                    say(_color(f"[workspace] {exc}", _Ansi.RED))
+                    continue
+                say(_color(f"[workspace] 已切换工作目录: {resolved}", _Ansi.GREEN))
+            else:
+                say(f"[workspace] 当前工作目录: {cfg.workspace or os.getcwd()}")
             continue
         if cmd == "permissions":
             _handle_permission_command(cfg, tokens, pipe, say)

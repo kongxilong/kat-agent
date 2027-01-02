@@ -1,4 +1,4 @@
-# 10 · Claude 风格内置工具（Read / Write / Edit / Glob / Grep / Bash / WebFetch / WebSearch / 任务族 / AskUserQuestion）
+# 10 · Claude 风格内置工具（Read / Write / Edit / Glob / Grep / Bash / BashOutput / KillShell / WebFetch / WebSearch / 任务族 / AskUserQuestion）
 
 > 系列文档：[返回使用主文档](../agentic.md)
 
@@ -22,7 +22,9 @@ Claude 的工具分两套体系：
 | `Edit` | Edit | 精确字符串替换（要求先 Read、`old_string` 唯一，可 `replace_all`） | 需审批 |
 | `Glob` | Glob | 按 glob 模式找文件（支持 `**` 与 `{a,b}`，按 mtime 倒序） | 自动放行 |
 | `Grep` | Grep | 正则搜索文件内容（`glob`/`type` 过滤、上下文、`files_with_matches`/`content`/`count`） | 自动放行 |
-| `Bash` | Bash | 在 workspace 下执行 Shell 命令（返回退出码 / stdout / stderr） | 需审批 |
+| `Bash` | Bash | 在 workspace 下执行 Shell 命令（返回退出码 / stdout / stderr）；`run_in_background=true` 可后台运行 | 需审批 |
+| `BashOutput` | BashOutput | 读取后台 Shell 的增量输出与状态（`block` 阻塞等待、`filter` 正则过滤行） | 自动放行 |
+| `KillShell` | KillShell | 终止后台 Shell（向进程组发送 SIGTERM / SIGKILL） | 自动放行 |
 | `WebFetch` | WebFetch | 抓取 URL 内容，HTML 转文本，有模型时按 `prompt` 提取/总结 | 需审批 |
 | `WebSearch` | WebSearch | 网页搜索（标题 / URL / 摘要，支持域名白名单 / 黑名单） | 需审批 |
 | `TaskCreate` | TaskCreate | 创建任务 | 自动放行 |
@@ -31,6 +33,8 @@ Claude 的工具分两套体系：
 | `TaskUpdate` | TaskUpdate | 更新状态 / 字段 / 依赖（`addBlocks` / `addBlockedBy`），`status=deleted` 删除 | 自动放行 |
 | `TodoWrite` | TodoWrite（兼容） | 整体替换待办清单（与 Task* 共用同一份存储） | 自动放行 |
 | `AskUserQuestion` | AskUserQuestion | 向用户提出 1-4 个带选项的问题（单选 / 多选） | 自动放行 |
+
+> 编码场景的完整工作流、`accept_edits` 权限模式、跨轮工具轨迹与工作目录切换见 [11 · 编码 Agent](11-coding-agent.md)。
 
 `Skill` 对应已有的 `load_skill`（渐进式披露），`memory` / `recall_memory` 对应已有的 `recall_memory`；`Agent` 子代理、`EnterPlanMode` / `ExitPlanMode`、`ToolSearch`、`NotebookEdit`、`EnterWorktree`、`Cron*`、`Monitor`、`LSP`、`Artifact`、computer/browser use 等重编排工具暂未迁移（权限模式已提供 `plan` 只读规划模式）。
 
@@ -80,11 +84,12 @@ print(rt.run("读一下 README.md 的前 40 行").answer)
 - `Grep` 默认 `output_mode=files_with_matches`；`content` 输出 `path:line:content`，上下文行以 `path-line-content` 展示（`-A/-B/-C`）；`count` 输出 `path:count` 加总计。支持 `-i`、`-n`、`-o`、`multiline`、`glob`、`type`、`head_limit`、`offset`。
 - `Grep` 默认跳过 `.git`、`node_modules`、`.venv`、`__pycache__` 等目录以及 >2MB 或二进制文件。
 
-### 3.3 Bash
+### 3.3 Bash / BashOutput / KillShell
 
 - 通过 `/bin/bash -c` 在 `workspace` 下执行，返回 `Exit code` 与 stdout/stderr；输出超过 30000 字符自动截断（保留首尾）。
 - `timeout` 单位为**毫秒**（对齐 Claude Code），默认 120000，最大 600000；该工具在注册时单独放宽了超时，不受全局 `tool_timeout`（默认 30s）限制。
-- 命令需经权限审批：`default` 模式 `ask`、`plan/deny` 模式拒绝、`auto` 模式放行；可在交互终端输入 `a` 在本会话内始终允许。
+- `run_in_background=true`：以独立进程组后台启动并立即返回 `Command running in background with ID: bash_N`，用于开发服务器、watch、长构建等；输出由 `BashOutput` 增量读取（`block`/`timeout` 等待新输出或结束，`filter` 正则过滤行），用 `KillShell` 终止进程组；缓冲上限 400k 字符，`pipeline.close()` 与进程退出时自动清理。
+- 命令需经权限审批：`default` 模式 `ask`、`accept_edits` 模式 `ask`（`BashOutput`/`KillShell` 自动放行）、`plan/deny` 模式拒绝、`auto` 模式放行；可在交互终端输入 `a` 在本会话内始终允许。
 
 ### 3.4 WebFetch / WebSearch
 
@@ -106,3 +111,4 @@ print(rt.run("读一下 README.md 的前 40 行").answer)
 ## 4. 测试
 
 `tests/test_builtin_tools.py` 覆盖：注册与 schema、权限模式判定、Read/Write/Edit 流程与守卫、Glob 排序/限制/花括号、Grep 各输出模式与过滤/上下文/跨行、Bash 退出码与超时、WebFetch 注入抓取/HTML 提取/摘要、WebSearch 注入搜索与域名过滤、任务族与 TodoWrite、AskUserQuestion 校验/回调/无通道降级、Runtime 自动附加与 Pipeline 注册开关。
+`tests/test_coding_capability.py` 覆盖：后台 Bash 输出/等待/过滤/终止、`accept_edits` 模式、工作目录切换、编码角色提示词/环境块与跨轮工具轨迹、缓存安全（详见 [11 · 编码 Agent](11-coding-agent.md)）。

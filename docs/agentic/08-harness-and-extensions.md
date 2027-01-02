@@ -56,7 +56,7 @@ with LocalStore(cfg.db_path) as store:
 
 ## Claude 风格内置工具
 
-`register_builtin_tools()`（`src/agentic/harness/builtin_tools.py`）注册 14 个对齐 Claude Code 的内置工具：`Read`、`Write`、`Edit`、`Glob`、`Grep`、`Bash`、`WebFetch`、`WebSearch`、`TaskCreate`、`TaskGet`、`TaskList`、`TaskUpdate`、`TodoWrite`、`AskUserQuestion`。`AgenticPipeline` 在 `AGENTIC.builtin_tools_enabled=true`（默认）时自动注册，`AgentRuntime` 在未显式限定 `tool_names` 时自动附加给模型；`Read`/`Glob`/`Grep`/任务族/`AskUserQuestion` 为只读自动放行，`Write`/`Edit`/`Bash`/`WebFetch`/`WebSearch` 默认需审批。`workspace` 指定文件与命令的工作根目录（默认进程当前目录）。详见 [10 · Claude 风格内置工具](10-builtin-tools.md)。
+`register_builtin_tools()`（`src/agentic/harness/builtin_tools.py`）注册 16 个对齐 Claude Code 的内置工具：`Read`、`Write`、`Edit`、`Glob`、`Grep`、`Bash`、`BashOutput`、`KillShell`、`WebFetch`、`WebSearch`、`TaskCreate`、`TaskGet`、`TaskList`、`TaskUpdate`、`TodoWrite`、`AskUserQuestion`。`AgenticPipeline` 在 `AGENTIC.builtin_tools_enabled=true`（默认）时自动注册，`AgentRuntime` 在未显式限定 `tool_names` 时自动附加给模型；`Read`/`Glob`/`Grep`/`BashOutput`/`KillShell`/任务族/`AskUserQuestion` 为只读自动放行，`Write`/`Edit`/`Bash`/`WebFetch`/`WebSearch` 默认需审批。`workspace` 指定文件与命令的工作根目录（默认进程当前目录）。编码角色（`AGENTIC.agent_profile=coding`）、跨轮工具轨迹、后台命令与 `accept_edits` 权限模式详见 [10 · Claude 风格内置工具](10-builtin-tools.md) 与 [11 · 编码 Agent](11-coding-agent.md)。
 
 ## Prompt 模板目录
 

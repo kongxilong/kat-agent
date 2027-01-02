@@ -27,12 +27,15 @@ import contextlib
 import contextvars
 import json
 import logging
+import os
+import platform
 import threading
 import time
 import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Callable, Iterable, TypedDict
 
@@ -94,6 +97,7 @@ from .disclosure import (
     format_memory_block,
     format_skill_block,
     harness_tool_schemas,
+    is_system_reminder_text,
     load_skill_schema,
     recall_memory_schema,
     wrap_system_reminder,
@@ -235,7 +239,8 @@ def _from_chat_dicts(messages: list[dict[str, Any]]) -> list[BaseMessage]:
         role = m.get("role", "user")
         content = m.get("content", "")
         if role == "system":
-            out.append(SystemMessage(content=content))
+            meta = {"kat_summary": True} if m.get("kat_summary") else None
+            out.append(SystemMessage(content=content, metadata=meta))
         elif role == "assistant":
             tool_calls = [
                 {
@@ -257,6 +262,91 @@ def _from_chat_dicts(messages: list[dict[str, Any]]) -> list[BaseMessage]:
         else:
             out.append(HumanMessage(content=content))
     return out
+
+
+_MAX_HISTORY_MESSAGES = 80
+_MAX_CONVERSATIONS = 32
+_MAX_STORED_MSG_CHARS = 12000
+_MAX_TRANSCRIPT_CHARS = 160000
+
+
+def _conversation_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
+    """从一次运行的完整消息中提取「可延续对话历史」（不含 system prompt / KAT.md 前缀）。
+
+    保留 assistant.tool_calls、tool 结果与上下文摘要标记 ``kat_summary``，
+    使下一轮模型能看到上一轮真实读过/改过什么，而不只是最终回答。
+    """
+    out: list[dict[str, Any]] = []
+    started = False
+    for m in messages:
+        if not started:
+            if isinstance(m, SystemMessage):
+                meta = getattr(m, "metadata", None) or {}
+                if meta.get("kat_summary"):
+                    started = True
+                    out.append({
+                        "role": "system",
+                        "content": str(m.content)[:_MAX_STORED_MSG_CHARS],
+                        "kat_summary": True,
+                    })
+                continue  # 丢弃每轮重建的 system prompt
+            if isinstance(m, HumanMessage) and is_system_reminder_text(str(m.content)):
+                continue  # 丢弃每轮重新读取的 KAT.md 前缀
+            started = True
+        if isinstance(m, SystemMessage):
+            meta = getattr(m, "metadata", None) or {}
+            item: dict[str, Any] = {
+                "role": "system",
+                "content": str(m.content)[:_MAX_STORED_MSG_CHARS],
+            }
+            if meta.get("kat_summary"):
+                item["kat_summary"] = True
+            out.append(item)
+        elif isinstance(m, HumanMessage):
+            out.append({"role": "user", "content": str(m.content)})
+        elif isinstance(m, ToolMessage):
+            out.append({
+                "role": "tool",
+                "content": str(m.content)[:_MAX_STORED_MSG_CHARS],
+                "name": m.name or "",
+                "tool_call_id": m.tool_call_id or "",
+            })
+        elif isinstance(m, AIMessage):
+            item = {"role": "assistant", "content": str(m.content)[:_MAX_STORED_MSG_CHARS]}
+            if m.tool_calls:
+                item["tool_calls"] = [
+                    {
+                        "id": c.get("id", ""),
+                        "name": c["name"],
+                        "arguments": c.get("args") or {},
+                    }
+                    for c in m.tool_calls
+                ]
+            out.append(item)
+        else:
+            out.append({"role": "user", "content": str(m.content)})
+    return out
+
+
+def _trim_transcript(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按轮次（user 边界）裁剪历史的头尾，保证 assistant tool_calls 与 tool 结果成对保留。"""
+    head: list[dict[str, Any]] = []
+    turns: list[list[dict[str, Any]]] = []
+    for m in messages:
+        role = m.get("role")
+        if role == "user":
+            turns.append([m])
+        elif turns:
+            turns[-1].append(m)
+        else:
+            head.append(m)
+    while len(turns) > 1 and (
+        sum(len(t) for t in turns) > _MAX_HISTORY_MESSAGES
+        or sum(len(str(x.get("content", ""))) for t in turns for x in t) > _MAX_TRANSCRIPT_CHARS
+    ):
+        turns.pop(0)
+    flat = head + [m for t in turns for m in t]
+    return flat[-_MAX_HISTORY_MESSAGES:]
 
 
 def _invoke_llm_with_stream(
@@ -361,6 +451,9 @@ class AgentRuntime:
         self.checkpointer = checkpointer if checkpointer is not None else InMemorySaver()
         self._sessions: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
         self._sessions_lock = threading.RLock()
+        # 会话级对话历史（含工具调用轨迹）：conversation_id -> 历史消息（供多轮编码延续）
+        self._conversations: "OrderedDict[str, list[dict[str, Any]]]" = OrderedDict()
+        self._conversations_lock = threading.RLock()
         self._approval_notified: set[str] = set()
         self._reader_app: Any = None
         self.context = context_manager or ContextManager(self.cfg, summarizer=self.llm)
@@ -447,12 +540,29 @@ class AgentRuntime:
         base = base_prompt or prompt_loader.get_prompt("system_assistant")
         catalog = list(skills) if skills is not None else list(self.skills)
         parts = [base]
+        if self.cfg.resolved_agent_profile() == "coding" and (
+            self.registry.has("Read") or self.registry.has("Bash")
+        ):
+            # 仅当编码工具（文件/命令）真实注册时注入运行环境，避免普通问答提示词膨胀
+            parts.append(self._environment_block())
         skill_block = build_skill_catalog(catalog)
         if skill_block:
             parts.append(skill_block)
         if memory_available:
             parts.append(build_memory_hint())
         return "\n\n".join(parts)
+
+    def _environment_block(self) -> str:
+        """编码 Agent 的运行环境信息（workspace / OS / Shell / 日期），随 system prompt 注入。"""
+        raw = str(getattr(self.cfg, "workspace", "") or "").strip()
+        workspace = Path(raw).expanduser().resolve() if raw else (self.cwd or Path.cwd())
+        return prompt_loader.get_prompt(
+            "agent_environment",
+            workspace=str(workspace),
+            os=platform.system() or "unknown",
+            shell=os.environ.get("SHELL", "/bin/bash"),
+            date=date.today().isoformat(),
+        )
 
     def build_context_blocks(
         self,
@@ -514,10 +624,31 @@ class AgentRuntime:
             if kat_md:
                 # 与 Claude Code 一致：插入在 system prompt 之后、全部历史之前
                 messages.append({"role": "user", "content": kat_md})
-        hist = [
-            {"role": h.get("role", "user"), "content": h.get("content", "")}
-            for h in list(history or [])[-10:]
-        ]
+        hist: list[dict[str, Any]] = []
+        for h in list(history or [])[-_MAX_HISTORY_MESSAGES:]:
+            if not isinstance(h, dict):
+                continue
+            role = h.get("role", "user")
+            content = h.get("content", "")
+            if role == "tool":
+                hist.append({
+                    "role": "tool",
+                    "content": content,
+                    "name": h.get("name", ""),
+                    "tool_call_id": h.get("tool_call_id", ""),
+                })
+            elif role == "assistant" and h.get("tool_calls"):
+                hist.append({
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": h["tool_calls"],
+                })
+            elif role == "system" and h.get("kat_summary"):
+                hist.append({"role": "system", "content": content, "kat_summary": True})
+            elif role == "system":
+                continue
+            else:
+                hist.append({"role": role, "content": content})
         messages.extend(hist)
         blocks = self.build_context_blocks(skills, memories, tool_names)
         if blocks:
@@ -1460,9 +1591,15 @@ class AgentRuntime:
             # REPL 的 Ctrl+C 或 /traces --serve 等阻塞命令
             controller.install()
         try:
+            conv_key = conversation_id or (rep.conversation_id if rep is not None else "")
+            history_list = list(history or [])
+            stored_history = self._get_conversation(conv_key) if conv_key else None
+            if stored_history:
+                # 同一会话在本进程内的上一轮：使用含工具调用轨迹的完整历史
+                history_list = stored_history
             messages, schemas, chosen_tools, selected_skills, top_memories, budget = self._prepare(
                 query,
-                history=history,
+                history=history_list,
                 memories=memories,
                 skills=skills,
                 tool_names=tool_names,
@@ -1484,7 +1621,7 @@ class AgentRuntime:
                 selected_skills=[s.name for s in selected_skills],
                 selected_tools=chosen_tools,
                 used_memories=[str(m.get("memory_id", "")) for m in top_memories],
-                history_turns=len(list(history or [])),
+                history_turns=len(history_list),
                 max_steps=budget,
                 token_window=self.cfg.token_window_for(self.model_name),
                 permission_mode=self.permissions.mode,
@@ -1498,7 +1635,7 @@ class AgentRuntime:
                 skills=[s.name for s in selected_skills],
                 tools=chosen_tools,
                 memories=[str(m.get("memory_id", "")) for m in top_memories],
-                history_turns=len(list(history or [])),
+                history_turns=len(history_list),
                 max_steps=budget,
                 token_window=self.cfg.token_window_for(self.model_name),
                 permission_mode=self.permissions.mode,
@@ -1541,6 +1678,7 @@ class AgentRuntime:
                 "budget": budget,
                 "on_token": on_token,
                 "thread_id": thread_id or "",
+                "conversation_id": conv_key,
             }
             self._remember_session(thread_id or "", session)
 
@@ -1558,13 +1696,16 @@ class AgentRuntime:
                 )
                 final = graph.invoke(Command(resume=approvals), config=config or None)
                 pending_requests, _ = self._pending_from_result(final)
-            return self._finalize(
+            result = self._finalize(
                 final,
                 graph=graph,
                 config=config or {},
                 session=session,
                 pending_requests=pending_requests,
             )
+            if conv_key and not result.pending_approval and not result.interrupted:
+                self._remember_conversation(conv_key, list((final or {}).get("messages") or []))
+            return result
         finally:
             if self._owns_interrupt and interrupt is None:
                 controller.restore()
@@ -1588,6 +1729,28 @@ class AgentRuntime:
                     if isinstance(req, dict):
                         requests.append(dict(req))
         return requests, interrupts
+
+    def _get_conversation(self, conversation_id: str) -> list[dict[str, Any]] | None:
+        if not conversation_id:
+            return None
+        with self._conversations_lock:
+            stored = self._conversations.get(conversation_id)
+            return [dict(m) for m in stored] if stored else None
+
+    def _remember_conversation(
+        self, conversation_id: str, messages: list[BaseMessage]
+    ) -> None:
+        """保存本轮结束后的对话历史（含工具调用轨迹），供同会话下一轮延续。"""
+        if not conversation_id or not messages:
+            return
+        transcript = _trim_transcript(_conversation_messages(messages))
+        if not transcript:
+            return
+        with self._conversations_lock:
+            self._conversations[conversation_id] = transcript
+            self._conversations.move_to_end(conversation_id)
+            while len(self._conversations) > _MAX_CONVERSATIONS:
+                self._conversations.popitem(last=False)
 
     def _remember_session(self, thread_id: str, session: dict[str, Any]) -> None:
         if not thread_id:
@@ -1795,9 +1958,15 @@ class AgentRuntime:
                 result = graph.invoke(Command(resume=approvals_map), config)
                 pending, _ = self._pending_from_result(result)
                 guard += 1
-            return self._finalize(
+            finalized = self._finalize(
                 result, graph=graph, config=config, session=sess, pending_requests=pending
             )
+            conv_key = str(sess.get("conversation_id") or "")
+            if conv_key and not finalized.pending_approval and not finalized.interrupted:
+                self._remember_conversation(
+                    conv_key, list((result or {}).get("messages") or [])
+                )
+            return finalized
         finally:
             reset_reporter(token)
 
@@ -1845,10 +2014,16 @@ class AgentRuntime:
                     snap = graph.get_state(config)
                     result = dict(snap.values or {})
                 pending, _ = self._pending_from_result(result)
-                return self._finalize(
+                finalized = self._finalize(
                     result, graph=graph, config=config, session=sess,
                     pending_requests=pending,
                 )
+                conv_key = str(sess.get("conversation_id") or "")
+                if conv_key and not finalized.pending_approval and not finalized.interrupted:
+                    self._remember_conversation(
+                        conv_key, list((result or {}).get("messages") or [])
+                    )
+                return finalized
             snap = graph.get_state(self._thread_config(thread_id, checkpoint_id))
             values = dict(snap.values or {})
             if not values:
@@ -1882,10 +2057,16 @@ class AgentRuntime:
             self._remember_session(branch_id, branch_sess)
             result = graph.invoke(seed, branch_cfg)
             pending, _ = self._pending_from_result(result)
-            return self._finalize(
+            finalized = self._finalize(
                 result, graph=graph, config=branch_cfg, session=branch_sess,
                 pending_requests=pending, final_thread_id=branch_id,
             )
+            conv_key = str(branch_sess.get("conversation_id") or "")
+            if conv_key and not finalized.pending_approval and not finalized.interrupted:
+                self._remember_conversation(
+                    conv_key, list((result or {}).get("messages") or [])
+                )
+            return finalized
         finally:
             reset_reporter(token)
 

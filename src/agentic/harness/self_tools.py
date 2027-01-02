@@ -357,7 +357,7 @@ def register_self_tools(
                 for name, info in (summary.get("modes") or {}).items()
             },
             "how_to_configure": [
-                "conf.yaml 的 AGENTIC.permissions：enabled: true + mode: default|auto|plan|ask|deny + allow/ask/deny 规则",
+                "conf.yaml 的 AGENTIC.permissions：enabled: true + mode: default|accept_edits|auto|plan|ask|deny + allow/ask/deny 规则",
                 "启动参数：--permission-mode <模式名>",
                 "交互终端：/permissions mode <模式名>；/permissions test <工具名>；/permissions allow|ask|deny <工具或通配>",
                 "环境变量：KAT_AGENTIC_PERMISSION_MODE，或 KAT_AGENTIC_PERMISSIONS_ALLOW/ASK/DENY",
@@ -379,6 +379,17 @@ def register_self_tools(
                 "model": model or "(未配置真实模型，离线/Mock 模式)",
                 "fallback_model": fallback,
                 "stream": bool(getattr(cfg, "stream", False)),
+                "agent_profile": (
+                    cfg.resolved_agent_profile()
+                    if hasattr(cfg, "resolved_agent_profile") else ""
+                ),
+                "workspace": str(
+                    getattr(cfg, "workspace", "")
+                    or os.getcwd()
+                ),
+                "builtin_tools_enabled": bool(
+                    getattr(cfg, "builtin_tools_enabled", False)
+                ),
                 "max_steps": int(getattr(cfg, "max_steps", 0) or 0),
                 "skills_count": len(skills),
                 "tools_count": len(registry_tools),

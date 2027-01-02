@@ -10,6 +10,8 @@
 | --- | --- | --- |
 | `system_assistant.md` | 通用 Agent 默认 System Prompt | `harness/runtime.py` |
 | `system_customer_service.md` | 客服/知识答疑 Agent System Prompt（变量 `summary` 为历史摘要） | `pipeline.py` |
+| `system_coding.md` | 编码 Agent System Prompt（写代码/建工程工作流；变量 `summary` 为历史摘要） | `pipeline.py` |
+| `agent_environment.md` | 编码 Agent 的运行环境块（变量 `workspace` / `os` / `shell` / `date`） | `harness/runtime.py` |
 | `intent_classifier.md` | 前置意图分类（chitchat / handoff / qa） | `router/intent.py` |
 | `query_rewriter.md` | 多轮查询改写（指代消解 / 检索改写） | `router/rewrite.py` |
 | `history_summarizer.md` | 上下文窗口超限后的历史摘要 | `harness/context.py` |

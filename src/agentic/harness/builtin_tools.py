@@ -22,11 +22,13 @@
 
 from __future__ import annotations
 
+import atexit
 import fnmatch
 import glob as _globlib
 import json
 import os
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -47,6 +49,8 @@ BUILTIN_TOOL_NAMES: tuple[str, ...] = (
     "Glob",
     "Grep",
     "Bash",
+    "BashOutput",
+    "KillShell",
     "WebFetch",
     "WebSearch",
     "TaskCreate",
@@ -62,6 +66,8 @@ BUILTIN_READ_ONLY_TOOLS: tuple[str, ...] = (
     "Read",
     "Glob",
     "Grep",
+    "BashOutput",
+    "KillShell",
     "TaskCreate",
     "TaskGet",
     "TaskList",
@@ -235,6 +241,10 @@ class _BuiltinState:
     max_bash_output_chars: int = _MAX_OUTPUT_DEFAULT
     max_fetch_chars_for_llm: int = 40_000
     max_fetch_return_chars: int = 20_000
+    shells: dict[str, "_BgShell"] = field(default_factory=dict)
+    shell_seq: int = 0
+    shells_lock: threading.Lock = field(default_factory=threading.Lock)
+    atexit_registered: bool = False
 
     def mark_read(self, path: Path) -> None:
         with self.lock:
@@ -243,6 +253,98 @@ class _BuiltinState:
     def was_read(self, path: Path) -> bool:
         with self.lock:
             return str(path) in self.read_files
+
+    def close_shells(self) -> None:
+        """终止全部后台 Shell 进程（Pipeline.close / atexit 兜底）。"""
+        with self.shells_lock:
+            shells = list(self.shells.values())
+        for shell in shells:
+            _terminate_shell(shell)
+
+
+class _BgShell:
+    """后台 Shell 进程：持续收集输出，支持增量读取（BashOutput）与终止（KillShell）。"""
+
+    _BUFFER_LIMIT = 400_000
+
+    def __init__(self, shell_id: str, command: str, proc: "subprocess.Popen[bytes]"):
+        self.shell_id = shell_id
+        self.command = command
+        self.proc = proc
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.output = ""
+        self.read_pos = 0
+        self.done = False
+        self.exit_code: int | None = None
+        self.dropped_chars = 0
+        self.reader = threading.Thread(
+            target=self._pump, name=f"kat-bg-{shell_id}", daemon=True
+        )
+        self.reader.start()
+
+    def _pump(self) -> None:
+        stream = self.proc.stdout
+        try:
+            if stream is not None:
+                fd = stream.fileno()
+                while True:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    self._append(chunk.decode("utf-8", errors="replace"))
+        except Exception:  # noqa: BLE001 - 管道关闭/进程被杀时静默结束
+            pass
+        try:
+            code = self.proc.wait()
+        except Exception:  # noqa: BLE001
+            code = None
+        with self.cond:
+            self.done = True
+            self.exit_code = code
+            self.cond.notify_all()
+
+    def _append(self, text: str) -> None:
+        with self.cond:
+            self.output += text
+            if len(self.output) > self._BUFFER_LIMIT:
+                cut = len(self.output) - self._BUFFER_LIMIT
+                self.output = self.output[cut:]
+                self.dropped_chars += cut
+                self.read_pos = max(0, self.read_pos - cut)
+            self.cond.notify_all()
+
+
+def _terminate_shell(shell: _BgShell, grace: float = 2.0) -> bool:
+    """终止后台 Shell 所在进程组；返回是否真正发送了信号。"""
+    if shell.proc.poll() is not None:
+        return False
+    try:
+        os.killpg(os.getpgid(shell.proc.pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            shell.proc.terminate()
+        except OSError:
+            return False
+    try:
+        shell.proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(shell.proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                shell.proc.kill()
+            except OSError:
+                pass
+        try:
+            shell.proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
+    try:
+        shell.reader.join(timeout=1.0)
+    except RuntimeError:
+        pass
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -729,11 +831,43 @@ def _tool_grep(state: _BuiltinState, pattern: Any = "", path: Any = None, glob: 
 # Bash
 # ---------------------------------------------------------------------------
 
+def _start_background_bash(state: _BuiltinState, cmd: str) -> str:
+    env = dict(os.environ)
+    env["KAT_AGENTIC_WORKSPACE"] = str(state.workspace)
+    try:
+        proc = subprocess.Popen(
+            ["/bin/bash", "-c", cmd],
+            cwd=str(state.workspace),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+            bufsize=0,
+        )
+    except OSError as exc:
+        return f"Error: failed to start background command: {exc}"
+    with state.shells_lock:
+        state.shell_seq += 1
+        shell_id = f"bash_{state.shell_seq}"
+        state.shells[shell_id] = _BgShell(shell_id, cmd, proc)
+        if not state.atexit_registered:
+            atexit.register(state.close_shells)
+            state.atexit_registered = True
+    return (
+        f"Command running in background with ID: {shell_id}\n"
+        "Use BashOutput to read its output (block=true waits for new output) and "
+        "KillShell to stop it."
+    )
+
+
 def _tool_bash(state: _BuiltinState, command: Any = "", timeout: Any = None,
-               description: Any = None, **_: Any) -> str:
+               description: Any = None, run_in_background: Any = False, **_: Any) -> str:
     cmd = str(command or "").strip()
     if not cmd:
         return "Error: command is required"
+    if bool(run_in_background):
+        return _start_background_bash(state, cmd)
     timeout_ms = timeout if isinstance(timeout, (int, float)) and timeout > 0 else 120_000
     timeout_s = max(0.1, min(float(timeout_ms) / 1000.0, 600.0))
     env = dict(os.environ)
@@ -769,6 +903,85 @@ def _tool_bash(state: _BuiltinState, command: Any = "", timeout: Any = None,
     if not stdout.strip() and not stderr.strip():
         parts.append("(no output)")
     return "\n".join(parts)
+
+
+def _tool_bash_output(state: _BuiltinState, bash_id: Any = "", block: Any = False,
+                      timeout: Any = None, filter: Any = None, **_: Any) -> str:
+    bid = str(bash_id or "").strip()
+    if not bid:
+        return "Error: bash_id is required (get it from a Bash run_in_background call)"
+    with state.shells_lock:
+        shell = state.shells.get(bid)
+    if shell is None:
+        known = ", ".join(sorted(state.shells)) or "(none)"
+        return f"Error: No background shell with ID {bid}. Known IDs: {known}"
+    wait_s = 0.0
+    if bool(block):
+        if isinstance(timeout, (int, float)) and timeout > 0:
+            wait_s = float(timeout) / 1000.0
+        else:
+            wait_s = 30.0
+        wait_s = max(0.0, min(wait_s, 60.0))
+        if wait_s > 0:
+            deadline = time.monotonic() + wait_s
+            with shell.cond:
+                start_len = len(shell.output)
+                while not shell.done and len(shell.output) <= max(start_len, shell.read_pos):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    shell.cond.wait(timeout=min(remaining, 0.25))
+    with shell.lock:
+        raw = shell.output[shell.read_pos:]
+        running = not shell.done
+        exit_code = shell.exit_code
+        dropped = shell.dropped_chars
+    pattern = str(filter or "").strip()
+    if pattern:
+        try:
+            rx = re.compile(pattern)
+        except re.error as exc:
+            return f"Error: invalid filter regex: {exc}"
+        raw = "\n".join(line for line in raw.splitlines() if rx.search(line))
+    take = min(len(raw), state.max_bash_output_chars)
+    chunk = raw[:take]
+    truncated = len(raw) > take
+    with shell.lock:
+        # 仅在未做过滤时精确推进读游标；过滤场景避免把未匹配输出误认为已消费
+        if not pattern:
+            shell.read_pos += take
+        elif truncated:
+            shell.read_pos = len(shell.output)
+    parts = [f"Status: {'running' if running else 'completed'}"]
+    if not running:
+        parts.append(f"Exit code: {exit_code}")
+    if dropped:
+        parts.append(f"(older output dropped: {dropped} chars)")
+    if chunk.strip():
+        parts.append(f"Output:\n{chunk}")
+    else:
+        parts.append("(no new output)")
+    if truncated:
+        parts.append("... (output truncated; call BashOutput again to read more)")
+    return "\n".join(parts)
+
+
+def _tool_kill_shell(state: _BuiltinState, bash_id: Any = "", **_: Any) -> str:
+    bid = str(bash_id or "").strip()
+    if not bid:
+        return "Error: bash_id is required"
+    with state.shells_lock:
+        shell = state.shells.get(bid)
+    if shell is None:
+        return f"Error: No background shell with ID {bid}"
+    if shell.proc.poll() is not None:
+        return f"Shell {bid} already exited with code {shell.exit_code}."
+    _terminate_shell(shell)
+    code = shell.proc.poll()
+    return (
+        f"Killed shell {bid} (command: {shell.command[:120]}; "
+        f"exit code: {code if code is not None else 'terminated'})."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1314,10 +1527,27 @@ _SCHEMAS: dict[str, dict[str, Any]] = {
     "Bash": _obj(
         {
             "command": {"type": "string", "description": "要执行的 Shell 命令（bash -c，工作目录为 workspace）"},
-            "timeout": {"type": "integer", "description": "超时毫秒数，默认 120000，最大 600000"},
+            "timeout": {"type": "integer", "description": "超时毫秒数，默认 120000，最大 600000（后台运行时不生效）"},
             "description": {"type": "string", "description": "命令用途的简短描述"},
+            "run_in_background": {
+                "type": "boolean",
+                "description": "为 true 时在后台启动并立即返回 shell ID（开发服务器/watch/长任务用），用 BashOutput 查看输出、KillShell 结束",
+            },
         },
         ["command"],
+    ),
+    "BashOutput": _obj(
+        {
+            "bash_id": {"type": "string", "description": "Bash run_in_background 返回的 shell ID，如 bash_1"},
+            "block": {"type": "boolean", "description": "为 true 时等待新输出或进程结束（最多 timeout 毫秒）"},
+            "timeout": {"type": "integer", "description": "block 等待超时毫秒数，默认 30000，最大 60000"},
+            "filter": {"type": "string", "description": "可选正则：仅返回匹配该正则的输出行"},
+        },
+        ["bash_id"],
+    ),
+    "KillShell": _obj(
+        {"bash_id": {"type": "string", "description": "要终止的后台 shell ID"}},
+        ["bash_id"],
     ),
     "WebFetch": _obj(
         {
@@ -1445,8 +1675,16 @@ _TOOL_META: dict[str, tuple[str, list[str]]] = {
     ),
     "Bash": (
         "在 workspace 下执行 Shell 命令（bash -c），返回退出码、stdout 与 stderr；"
-        "支持 timeout（毫秒）。",
+        "支持 timeout（毫秒）；run_in_background=true 时后台运行并返回 shell ID（用于开发服务器/长任务）。",
         ["终端", "执行命令", "shell", "bash"],
+    ),
+    "BashOutput": (
+        "读取后台 Shell 的增量输出与运行状态；block=true 可等待新输出或进程结束，filter 可正则过滤行。",
+        ["后台输出", "查看输出", "bash output"],
+    ),
+    "KillShell": (
+        "终止由 Bash run_in_background 启动的后台 Shell（向进程组发 SIGTERM/SIGKILL）。",
+        ["终止命令", "停止服务", "kill shell"],
     ),
     "WebFetch": (
         "抓取指定 http(s) URL 的内容并转为文本；配置了模型时按 prompt 提取/总结，否则返回页面正文。",
@@ -1482,6 +1720,22 @@ _TOOL_META: dict[str, tuple[str, list[str]]] = {
         ["询问用户", "让用户选择", "ask user question"],
     ),
 }
+
+
+def set_builtin_workspace(registry: Any, workspace: str | Path) -> str:
+    """切换内置工具的 workspace（文件工具与 Bash 立即生效）。"""
+    state = getattr(registry, "_builtin_state", None)
+    target = Path(workspace).expanduser().resolve()
+    if state is not None:
+        state.workspace = target
+    return str(target)
+
+
+def close_builtin_tools(registry: Any) -> None:
+    """清理内置工具持有的后台 Shell 进程。"""
+    state = getattr(registry, "_builtin_state", None)
+    if state is not None:
+        state.close_shells()
 
 
 def register_builtin_tools(
@@ -1534,6 +1788,8 @@ def register_builtin_tools(
         "Glob": _tool_glob,
         "Grep": _tool_grep,
         "Bash": _tool_bash,
+        "BashOutput": _tool_bash_output,
+        "KillShell": _tool_kill_shell,
         "WebFetch": _tool_web_fetch,
         "WebSearch": _tool_web_search,
         "TaskCreate": _tool_task_create,
@@ -1544,7 +1800,17 @@ def register_builtin_tools(
         "AskUserQuestion": _tool_ask_user_question,
     }
     # Bash/Web 工具自身有更长超时，避免被默认 tool_timeout(30s) 提前截断
-    tool_timeouts = {"Bash": 620.0, "WebFetch": 60.0, "WebSearch": 60.0}
+    tool_timeouts = {
+        "Bash": 620.0, "BashOutput": 70.0, "KillShell": 15.0,
+        "WebFetch": 60.0, "WebSearch": 60.0,
+    }
+    # 供 Pipeline.set_workspace / close 访问内置工具状态（后台进程、工作目录）
+    registry._builtin_state = state
+    if not hasattr(registry, "set_builtin_workspace"):
+        registry.set_builtin_workspace = (
+            lambda path: set_builtin_workspace(registry, path)
+        )
+        registry.close_builtin_tools = lambda: close_builtin_tools(registry)
 
     registered: list[str] = []
     for name in BUILTIN_TOOL_NAMES:

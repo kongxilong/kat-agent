@@ -158,5 +158,6 @@ with LocalStore(cfg.db_path, dim=cfg.embed_dim) as store:
 | [08 · 扩展 Skills / Tools、LangGraph 进阶与稳定性](agentic/08-harness-and-extensions.md) | Skill/Tool 扩展、自省工具（文档/工具/技能/模式）、Prompt 模板目录、checkpointer、fallback/上下文压缩/并发/中断 |
 | [09 · MCP Server、配置与 Runtime 接入](agentic/09-mcp.md) | MCP 协议 Server/Client、`AGENTIC.mcp` 配置、远端工具接入（对外即远端原名）|
 | [10 · Claude 风格内置工具](agentic/10-builtin-tools.md) | Read/Write/Edit/Glob/Grep/Bash/WebFetch/WebSearch/任务族/AskUserQuestion 的注册、权限、配置与差异 |
+| [11 · 编码 Agent：写代码与创建工程能力](agentic/11-coding-agent.md) | 编码角色提示词、跨轮工具轨迹、后台命令、工作目录切换、`accept_edits` 与缓存安全、与 Claude Code 的差距 |
 
 相关独立文档：[检索引擎](retrieval.md) · [RAG 评测](evaluation.md) · [配置参考](configuration_reference.md) · [旧版 CLI](cli.md) · [版本更新记录](../update_record/)

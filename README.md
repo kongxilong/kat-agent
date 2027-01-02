@@ -11,7 +11,7 @@
 - **完整 RAG 链路**：意图路由（规则/缓存/小模型）、精准与向量语义缓存、多轮指代消解、BM25 + 向量混合召回 + RRF + 模型精排、Small-to-Big、CRAG 自反思。
 - **LangGraph ReAct Harness**：Top-K 动态加载 Skills/Tools/Memory；内置遵循 MCP 协议的 Server/Client，`AGENTIC.mcp` 配置 stdio / HTTP MCP Server，远端工具以远端原名注册为普通 Tool 传给模型并调用；工具并发保序执行、超时与指数退避重试。
 - **主备模型容错**：`fallback_model` / `fallbacks` 配置备用模型，主模型限流或失败自动切换（流式调用在尚未输出 token 时同样自动切换 backup）；`/model` 会话内切换模型，`/stat` 按次记录并合计 token 消耗（`usage.jsonl`）。
-- **Claude 风格内置工具**：对齐 Claude Code 的 `Read / Write / Edit / Glob / Grep / Bash / WebFetch / WebSearch / TaskCreate / TaskGet / TaskList / TaskUpdate / TodoWrite / AskUserQuestion`，由权限层统一管控（只读自动放行，写文件 / 命令 / 联网默认审批）；
+- **Claude 风格内置工具与编码 Agent**：对齐 Claude Code 的 `Read / Write / Edit / Glob / Grep / Bash / BashOutput / KillShell / WebFetch / WebSearch / TaskCreate / TaskGet / TaskList / TaskUpdate / TodoWrite / AskUserQuestion`；编码角色（`AGENTIC.agent_profile=coding`）自带编码 System Prompt、运行环境信息、跨轮工具调用轨迹、后台命令与 `accept_edits` 权限模式，可由 CLI 直接创建工程、多文件改代码并运行测试验证（详见 `docs/agentic/11-coding-agent.md`）；
 - **执行前权限审批**：对齐 Claude Code 的 `default / auto / plan / ask / deny` 模式与 `allow / ask / deny` 规则组；基于 LangGraph `interrupt()` 暂停检查点、多工具合并为一次统一审批，`Command(resume=...)` 从检查点现场恢复（不重跑已执行步骤），并支持 `history/resume/time_travel` 时光旅行。
 - **会话与可观测**：会话目录综合当前会话 + SQLite 记忆 + 日志；按 session 分目录日志且每条带 `session_id`；`agent_io.jsonl` 完整记录每次 LLM 召回的 messages/响应与工具执行前后入参；本地 LangSmith 兼容 Run 树与 Web UI（默认 `127.0.0.1`，不上传云端）。
 

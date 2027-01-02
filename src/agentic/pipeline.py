@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .config import AgenticConfig
@@ -37,7 +38,7 @@ from .knowledge import (
 )
 from .llm import ChatModel, create_chat_model
 from .memory import MemoryManager
-from .permissions import ApprovalHandler, PermissionManager
+from .permissions import ApprovalHandler, PermissionManager, is_read_only_tool
 from .prompts import prompt_loader
 from .observability import (
     EventReporter,
@@ -128,8 +129,10 @@ class AgenticPipeline:
                 llm=self.llm,
                 ask_user=self._ask_user,
             )
+        workspace = str(getattr(self.cfg, "workspace", "") or "").strip()
         self.runtime = AgentRuntime(
-            self.cfg, self.registry, self.llm, self.skills, permissions=self.permissions
+            self.cfg, self.registry, self.llm, self.skills, permissions=self.permissions,
+            cwd=workspace or None,
         )
 
     def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
@@ -139,6 +142,34 @@ class AgenticPipeline:
     def set_ask_user_handler(self, handler: Any) -> None:
         """供 CLI/服务注入 AskUserQuestion 交互回调 ``(questions) -> {question: answer}``。"""
         self._ask_user_handler = handler
+
+    def workspace(self) -> str:
+        """当前文件/命令工具的工作目录（未显式配置时为进程当前目录）。"""
+        raw = str(getattr(self.cfg, "workspace", "") or "").strip()
+        return str(Path(raw).expanduser().resolve()) if raw else str(Path.cwd().resolve())
+
+    def set_workspace(self, path: str | Path) -> str:
+        """切换工作目录：同步 cfg.workspace、内置工具状态、runtime.cwd 与 KAT.md 查找目录。"""
+        target = Path(path).expanduser().resolve()
+        if not target.exists() or not target.is_dir():
+            raise ValueError(f"工作目录不存在或不是目录: {target}")
+        self.cfg.workspace = str(target)
+        setter = getattr(self.registry, "set_builtin_workspace", None)
+        if callable(setter):
+            setter(str(target))
+        self.runtime.cwd = target
+        return str(target)
+
+    def close(self) -> None:
+        closer = getattr(self.registry, "close_builtin_tools", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:  # noqa: BLE001 - 清理后台进程失败不影响退出
+                pass
+        close = getattr(self.runtime, "close", None)
+        if callable(close):
+            close()
 
     def _ask_user(self, questions: list[dict[str, Any]]) -> Any:
         """AskUserQuestion 的桥接：未注入交互通道时返回 None（工具会提示改用文字提问）。"""
@@ -152,11 +183,7 @@ class AgenticPipeline:
         """Runtime 持有的 MCPManager（未配置 MCP 时为 None）。"""
         return getattr(self.runtime, "mcp", None)
 
-    def close(self) -> None:
-        """释放 Pipeline 持有的外部资源（MCP 子进程/连接等）。"""
-        close = getattr(self.runtime, "close", None)
-        if callable(close):
-            close()
+    # close() 已在上面与内置工具后台进程清理一并实现
 
     def __enter__(self) -> "AgenticPipeline":
         return self
@@ -269,7 +296,10 @@ class AgenticPipeline:
                 use_cache=use_cache,
             )
             history = self.memory.short_term(conversation_id)
-            decision: RouteDecision = self.router.route(query, history, use_cache=use_cache)
+            profile = self.cfg.resolved_agent_profile()
+            # 编码 Agent 的动作型请求不走语义缓存（避免跳过文件/命令执行或返回过期结果）
+            cache_allowed = bool(use_cache) and profile != "coding"
+            decision: RouteDecision = self.router.route(query, history, use_cache=cache_allowed)
             rep.emit(
                 "route_decision",
                 message="意图路由完成",
@@ -346,8 +376,9 @@ class AgenticPipeline:
                     memory_recall=_recall_memory,
                     reporter=rep,
                     on_token=on_token,
+                    conversation_id=conversation_id,
                     base_prompt=prompt_loader.get_prompt(
-                        "system_customer_service", summary=ctx["summary"]
+                        self.cfg.profile_prompt_name(), summary=ctx["summary"]
                     ),
                 )
                 answer = run.answer
@@ -355,7 +386,18 @@ class AgenticPipeline:
                 assistant_meta = {"skills": run.selected_skills, "tools": run.selected_tools}
                 if run_interrupted:
                     assistant_meta["interrupted"] = True
-                if use_cache and answer and not answer.startswith('{"error"'):
+                called_tools = [
+                    str(call.get("name") or "")
+                    for trace in (getattr(run, "traces", None) or [])
+                    for call in (getattr(trace, "tool_calls", None) or [])
+                ]
+                has_side_effect = any(
+                    name and not is_read_only_tool(name) for name in called_tools
+                )
+                if (
+                    cache_allowed and answer and not answer.startswith('{"error"')
+                    and not run_interrupted and not has_side_effect
+                ):
                     self.cache.put(decision.rewritten_query, answer)
                 if remember and answer:
                     self.memory.remember(

@@ -28,3 +28,4 @@
 | [0.1.0.22](0.1.0.22/UPDATE.md) | 2027-01-01 | 默认配置根目录迁移至 `~/.kat`（conf.yaml / skills / logs / db，支持 `KAT_HOME` 与旧 `data/` 路径映射）；新增工作目录 `KAT.md` 注入，按 Claude Code 位置作为 system prompt 之后、历史之前的第一条 `<system-reminder>` user 消息 |
 | [0.1.0.23](0.1.0.23/UPDATE.md) | 2027-01-01 | MCP 前缀改为纯内部约定：删除 `tool_prefix`/`prefix` 配置与环境变量，模型/CLI/list_tools/权限规则统一使用远端工具原名 |
 | [0.1.0.24](0.1.0.24/UPDATE.md) | 2027-01-02 | 新增 Claude 风格内置工具：Read/Write/Edit/Glob/Grep/Bash/WebFetch/WebSearch/TaskCreate/TaskGet/TaskList/TaskUpdate/TodoWrite/AskUserQuestion；权限层登记只读与写工具、ToolSpec 支持单工具超时、CLI 接入 AskUserQuestion、新增 web_fetch_extract 模板与内置工具文档 |
+| [0.1.0.25](0.1.0.25/UPDATE.md) | 2027-01-02 | 编码 Agent 能力补齐：编码 System Prompt + agent_profile/环境块、默认 max_steps=24、跨轮工具轨迹、Bash 后台运行 + BashOutput/KillShell、/workspace 切换、accept_edits 权限模式、编码角色与副作用工具不写语义缓存；新增编码能力文档与测试 |

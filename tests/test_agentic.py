@@ -218,6 +218,8 @@ def test_retrieval_backend_shared(cfg, store, tmp_path):
 
 
 def test_pipeline_end_to_end(cfg, store):
+    # 客服/知识问答角色才启用语义缓存；编码角色（默认 auto→coding）不走缓存
+    cfg.agent_profile = "customer_service"
     pipe = AgenticPipeline(cfg, store=store)
     pipe.ingestor.ingest_dir(SAMPLE_KB, mode="full")
     r1 = pipe.handle("年假怎么申请？", conversation_id="c1", user_id="u1")

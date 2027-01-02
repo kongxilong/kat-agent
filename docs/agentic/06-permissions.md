@@ -45,12 +45,13 @@ LLM 返回 tool_calls（可能多个）
 | 模式 | allow | ask | deny | 说明 |
 | --- | --- | --- | --- | --- |
 | `default` | 只读工具 | `*` | 无 | 只读自动放行，其余需审批（推荐） |
+| `accept_edits` | 只读工具 + `Write` / `Edit` | `*` | 无 | 接受编辑：文件编辑自动放行，`Bash` / 联网 / MCP 仍需审批（编码推荐） |
 | `auto` | `*` | 无 | 无 | 全部自动放行，仅受自定义 `deny` 约束 |
 | `plan` | 只读工具 | 无 | `*` | 只读规划模式，写操作直接拒绝（不弹窗） |
 | `ask` | 无 | `*` | 无 | 所有工具调用都要确认 |
 | `deny` | 无 | 无 | `*` | 拒绝一切工具调用 |
 
-只读工具（`_READ_ONLY_TOOLS`）：`knowledge_search`、`crag_reflect`、`query_order`、`load_skill`、`recall_memory`，Agent 自省工具 `agent_docs`、`list_tools`、`list_skills`、`agent_status`，以及 Claude 风格内置工具中的只读项 `Read`、`Glob`、`Grep`、`TaskCreate`、`TaskGet`、`TaskList`、`TaskUpdate`、`TodoWrite`、`AskUserQuestion`（均不修改任何状态，永不触发审批；详见 [08 · 扩展 Skills / Tools](08-harness-and-extensions.md) 与 [10 · 内置工具](10-builtin-tools.md)）。
+只读工具（`_READ_ONLY_TOOLS`）：`knowledge_search`、`crag_reflect`、`query_order`、`load_skill`、`recall_memory`，Agent 自省工具 `agent_docs`、`list_tools`、`list_skills`、`agent_status`，以及 Claude 风格内置工具中的只读项 `Read`、`Glob`、`Grep`、`BashOutput`、`KillShell`、`TaskCreate`、`TaskGet`、`TaskList`、`TaskUpdate`、`TodoWrite`、`AskUserQuestion`（均不修改任何状态，永不触发审批；详见 [08 · 扩展 Skills / Tools](08-harness-and-extensions.md) 与 [10 · 内置工具](10-builtin-tools.md)）。
 非只读（`_WRITE_TOOLS` 语义上的写操作）：`knowledge_ingest`、`create_ticket`、内置工具中的 `Write`、`Edit`、`Bash`、`WebFetch`、`WebSearch`、所有 MCP 远端工具与自定义工具。
 
 ## 3. 规则优先级
@@ -87,7 +88,7 @@ AGENTIC:
 
 | 变量 | 作用 |
 | --- | --- |
-| `KAT_AGENTIC_PERMISSION_MODE` | 指定模式（`default/auto/plan/ask/deny` 或自定义模式名） |
+| `KAT_AGENTIC_PERMISSION_MODE` | 指定模式（`default/accept_edits/auto/plan/ask/deny` 或自定义模式名） |
 | `KAT_AGENTIC_PERMISSIONS_ALLOW` | 覆盖/追加 allow 规则（逗号分隔） |
 | `KAT_AGENTIC_PERMISSIONS_ASK` | 覆盖/追加 ask 规则 |
 | `KAT_AGENTIC_PERMISSIONS_DENY` | 覆盖/追加 deny 规则 |

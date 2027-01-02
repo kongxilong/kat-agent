@@ -10,7 +10,7 @@ Tab 补全覆盖四类内容，均支持轻度拼写容错（Damerau-Levenshtein
 - 根命令：`/help`、`/permissions`、`/search`、`/traces` 等；
 - 子命令参数：`/permissions mode`、`/permissions allow`、`/permissions reset` 等；
 - 子命令选项：`/search --mode`、`/search --permission-mode`、`/logs --name` 等（从 `argparse` 解析器自动提取）；
-- 选项取值：`--permission-mode` / `/permissions mode` 的模式名（`default / ask / auto / plan / deny`）、`--mode` 的检索模式（`hybrid / dense / sparse`）、`--name` 的事件名等。
+- 选项取值：`--permission-mode` / `/permissions mode` 的模式名（`default / accept_edits / ask / auto / plan / deny`）、`--mode` 的检索模式（`hybrid / dense / sparse`）、`--name` 的事件名等。
 
 当补全候选有多个时会列出候选项并保留当前输入，唯一命中时自动补全并在必要时追加空格；普通自然语言提问不会触发命令补全。
 
@@ -96,6 +96,10 @@ Tab 补全覆盖四类内容，均支持轻度拼写容错（Damerau-Levenshtein
 # 工具权限审批：交互终端内用 /permissions 查看或热切换；启动参数指定模式
 # （完整用法、触发条件、interrupt 恢复与程序化 API 见 docs/agentic/06-permissions.md）
 .venv/bin/python -m src.agentic.cli repl --permission-mode default
+# 编码场景：指定工作目录、编码角色与接受编辑模式
+.venv/bin/python -m src.agentic.cli repl --workspace . --agent-profile coding --permission-mode accept_edits
 >>> /permissions test create_ticket
 >>> /permissions mode ask
+>>> /workspace                 # 查看当前工作目录
+>>> /workspace /path/to/proj   # 切换文件/命令工具的工作目录
 ```

@@ -80,16 +80,29 @@ _READ_ONLY_TOOLS = [
     "load_skill", "recall_memory",
     "agent_docs", "list_tools", "list_skills", "agent_status",
     "Read", "Glob", "Grep",
+    "BashOutput", "KillShell",
     "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TodoWrite",
     "AskUserQuestion",
 ]
 _WRITE_TOOLS = ["knowledge_ingest", "create_ticket", "Write", "Edit", "Bash"]
+
+
+def is_read_only_tool(name: str) -> bool:
+    """工具是否只读（无文件/系统副作用）：只读工具默认自动放行且结果可安全缓存。"""
+    return str(name or "") in _READ_ONLY_TOOLS
 
 BUILTIN_MODES: dict[str, PermissionMode] = {
     "default": PermissionMode(
         name="default",
         description="只读工具自动放行，其余工具需用户审批（推荐）",
         allow=list(_READ_ONLY_TOOLS),
+        ask=["*"],
+        deny=[],
+    ),
+    "accept_edits": PermissionMode(
+        name="accept_edits",
+        description="接受编辑模式：只读工具与 Write/Edit 自动放行，Bash/Web/MCP 等仍需审批",
+        allow=list(_READ_ONLY_TOOLS) + ["Write", "Edit"],
         ask=["*"],
         deny=[],
     ),

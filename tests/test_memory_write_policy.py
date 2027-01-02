@@ -82,6 +82,7 @@ def test_add_exchange_writes_ordered_pair_in_one_transaction(cfg, store):
 
 
 def test_pipeline_records_complete_turn_for_all_branches(cfg, store):
+    cfg.agent_profile = "customer_service"  # 语义缓存分支属于客服角色
     cfg.context_recent_turns = 4
     llm = ScriptedLLM([LLMResponse(content="差旅住宿一线城市每晚不超过 500 元。")])
     pipe = AgenticPipeline(cfg, store=store, llm=llm, extra_tools=True)

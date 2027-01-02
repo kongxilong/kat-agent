@@ -5,7 +5,9 @@ from .builtin_tools import (
     BUILTIN_TOOL_NAMES,
     FetchedPage,
     TaskStore,
+    close_builtin_tools,
     register_builtin_tools,
+    set_builtin_workspace,
 )
 from .context import ContextBudget, ContextManager, ContextResult, count_messages_tokens, estimate_tokens
 from .interrupt import InterruptController
@@ -34,7 +36,7 @@ __all__ = [
     "Skill", "load_skills", "select_top_k",
     "SELF_TOOL_NAMES", "register_self_tools",
     "BUILTIN_TOOL_NAMES", "BUILTIN_READ_ONLY_TOOLS", "FetchedPage", "TaskStore",
-    "register_builtin_tools",
+    "register_builtin_tools", "set_builtin_workspace", "close_builtin_tools",
     "ToolRegistry", "ToolSpec", "make_tool_result", "MCP_TOOL_PREFIX", "strip_mcp_prefix",
     "Spinner", "DEFAULT_EVENT_MESSAGES",
 ]
