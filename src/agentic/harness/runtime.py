@@ -99,6 +99,7 @@ from .disclosure import (
     wrap_system_reminder,
 )
 from .interrupt import InterruptController
+from .builtin_tools import BUILTIN_TOOL_NAMES
 from .self_tools import SELF_TOOL_NAMES
 from .skills import Skill
 from .tools import ToolRegistry, make_tool_result
@@ -374,7 +375,7 @@ class AgentRuntime:
             if self.cfg.langsmith.enabled and self.cfg.langsmith.mode != "off"
             else None
         )
-        # MCP 接入：配置启用且存在 servers 时自动连接并把远端工具注册为 mcp_<tool_name>
+        # MCP 接入：配置启用且存在 servers 时自动连接并注册远端工具（对外名称即远端原名）
         self._owns_mcp = False
         self.mcp: Any = mcp_manager
         if self.mcp is not None:
@@ -758,8 +759,8 @@ class AgentRuntime:
 
             tools.append(
                 StructuredTool.from_function(
-                    func=_make_adapter(name),
-                    name=spec.name,
+                    func=_make_adapter(spec.exposed_name),
+                    name=spec.exposed_name,
                     description=spec.description,
                     args_schema=spec.parameters or {"type": "object", "properties": {}},
                 )
@@ -795,22 +796,30 @@ class AgentRuntime:
         declared_tools: list[str] = []
         for s in skill_pool:
             for t in s.tools:
-                if t in self.registry._tools and t not in declared_tools:
-                    declared_tools.append(t)
+                spec = self.registry.get(t)
+                if spec is not None and spec.exposed_name not in declared_tools:
+                    declared_tools.append(spec.exposed_name)
         if tool_names is not None:
-            chosen_tools = list(dict.fromkeys(
-                [t for t in tool_names if t in self.registry._tools] + declared_tools
-            ))
+            picked: list[str] = []
+            for t in tool_names:
+                spec = self.registry.get(t)
+                if spec is not None and spec.exposed_name not in picked:
+                    picked.append(spec.exposed_name)
+            chosen_tools = list(dict.fromkeys(picked + declared_tools))
         else:
             chosen_tools = declared_tools
             if not chosen_tools:
-                chosen_tools = list(self.registry._tools)
+                chosen_tools = self.registry.tool_names()
             # MCP 工具视为普通 tool 一并传给模型（即使 skill 声明了别的工具也始终附加）
             mcp_tools = self.registry.mcp_tool_names()
             chosen_tools = list(dict.fromkeys(chosen_tools + mcp_tools))
             # Agent 自省工具（使用文档 / 工具 / 技能 / 当前模式）已注册时始终附加
-            self_tools = [n for n in SELF_TOOL_NAMES if n in self.registry._tools]
+            self_tools = [n for n in SELF_TOOL_NAMES if self.registry.has(n)]
             chosen_tools = list(dict.fromkeys(chosen_tools + self_tools))
+            # Claude 风格内置工具（Read/Write/Edit/Glob/Grep/Bash/Web* /任务族/询问）
+            # 已注册时始终附加，不因 skill 声明了工具子集而被隐藏
+            builtin_tools = [n for n in BUILTIN_TOOL_NAMES if self.registry.has(n)]
+            chosen_tools = list(dict.fromkeys(chosen_tools + builtin_tools))
 
         # 内部披露工具：技能目录非空即可按需加载；提供记忆回调才暴露 recall_memory
         harness_names: list[str] = []
@@ -1117,7 +1126,7 @@ class AgentRuntime:
                 if name in HARNESS_TOOL_NAMES:
                     decisions[call["id"]] = (True, "internal_tool")
                     continue
-                if name not in self.registry._tools:
+                if not self.registry.has(name):
                     # 未注册工具交给 ToolNode 产生可读错误
                     decisions[call["id"]] = (True, "unregistered")
                     continue
@@ -1198,7 +1207,7 @@ class AgentRuntime:
                         decision="deny",
                         arguments=call.get("arguments") or {},
                     )
-                elif allowed and call["name"] in self.registry._tools:
+                elif allowed and self.registry.has(call["name"]):
                     _emit(
                         "permission_allowed",
                         message=f"权限放行工具 {call['name']}",
@@ -1883,7 +1892,7 @@ class AgentRuntime:
     def stats(self) -> dict[str, Any]:
         return {
             "skills": len(self.skills),
-            "tools": list(self.registry._tools),
+            "tools": self.registry.tool_names(),
             "llm": type(self.llm).__name__,
             "model": self.model_name,
             "max_steps": self.cfg.max_steps,

@@ -26,3 +26,5 @@
 | [0.1.0.20](0.1.0.20/UPDATE.md) | 2027-01-01 | 补齐权限审批使用文档：触发条件矩阵、interrupt 批量审批与恢复、程序化 API、事件排查 |
 | [0.1.0.21](0.1.0.21/UPDATE.md) | 2027-01-01 | CLI 补全增强（子命令/选项/取值/模糊容错、兼容 libedit）；全部 Prompt 抽取为可编辑 md 模板；新增 `agent_docs`/`list_tools`/`list_skills`/`agent_status` 自省工具；意图分类不再把明确追问判为闲聊 |
 | [0.1.0.22](0.1.0.22/UPDATE.md) | 2027-01-01 | 默认配置根目录迁移至 `~/.kat`（conf.yaml / skills / logs / db，支持 `KAT_HOME` 与旧 `data/` 路径映射）；新增工作目录 `KAT.md` 注入，按 Claude Code 位置作为 system prompt 之后、历史之前的第一条 `<system-reminder>` user 消息 |
+| [0.1.0.23](0.1.0.23/UPDATE.md) | 2027-01-01 | MCP 前缀改为纯内部约定：删除 `tool_prefix`/`prefix` 配置与环境变量，模型/CLI/list_tools/权限规则统一使用远端工具原名 |
+| [0.1.0.24](0.1.0.24/UPDATE.md) | 2027-01-02 | 新增 Claude 风格内置工具：Read/Write/Edit/Glob/Grep/Bash/WebFetch/WebSearch/TaskCreate/TaskGet/TaskList/TaskUpdate/TodoWrite/AskUserQuestion；权限层登记只读与写工具、ToolSpec 支持单工具超时、CLI 接入 AskUserQuestion、新增 web_fetch_extract 模板与内置工具文档 |

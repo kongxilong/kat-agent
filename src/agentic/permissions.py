@@ -72,13 +72,18 @@ class PermissionMode:
         }
 
 
-# 只读工具：查询、检索、自反思、按需加载技能/记忆、Agent 自省（文档/工具/技能/模式）
+# 只读工具：查询、检索、自反思、按需加载技能/记忆、Agent 自省（文档/工具/技能/模式），
+# 以及 Claude 风格内置工具中的只读项（Read/Glob/Grep、任务清单读写、交互提问）。
+# 写文件/命令/联网类内置工具（Write/Edit/Bash/WebFetch/WebSearch）默认走 ask 审批。
 _READ_ONLY_TOOLS = [
     "knowledge_search", "crag_reflect", "query_order",
     "load_skill", "recall_memory",
     "agent_docs", "list_tools", "list_skills", "agent_status",
+    "Read", "Glob", "Grep",
+    "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "TodoWrite",
+    "AskUserQuestion",
 ]
-_WRITE_TOOLS = ["knowledge_ingest", "create_ticket"]
+_WRITE_TOOLS = ["knowledge_ingest", "create_ticket", "Write", "Edit", "Bash"]
 
 BUILTIN_MODES: dict[str, PermissionMode] = {
     "default": PermissionMode(

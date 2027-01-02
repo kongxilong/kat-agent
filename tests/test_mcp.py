@@ -333,7 +333,7 @@ def test_http_client_end_to_end_and_sse() -> None:
 def test_mcp_config_parsing_variants() -> None:
     cfg = MCPConfig.from_dict({
         "enabled": True,
-        "tool_prefix": "mcp_",
+        "tool_prefix": "ignored-legacy",
         "servers": {
             "demo": {
                 "transport": "stdio", "command": "python",
@@ -362,9 +362,11 @@ def test_mcp_config_parsing_variants() -> None:
     assert cfg3.server("x") is not None and cfg3.server("x").transport == "http"
     assert MCPConfig.from_dict(None).servers == []
 
-    # prefix 优先级：server 自身 > config.tool_prefix
-    assert cfg3.servers[0].effective_prefix("mcp_") == "mcp_"
-    assert MCPServerConfig(name="p", prefix="srv_").effective_prefix("mcp_") == "srv_"
+    # 前缀为纯内部约定：不再有任何前缀配置字段，旧配置里的 tool_prefix / prefix 被忽略
+    assert not hasattr(cfg, "tool_prefix") and "tool_prefix" not in cfg.as_dict()
+    legacy = MCPServerConfig.from_dict("p", {"command": "python", "prefix": "srv_", "tool_prefix": "srv_"})
+    assert not hasattr(legacy, "prefix") and "prefix" not in legacy.as_dict()
+    assert legacy.command == "python"
 
     # 校验
     assert MCPServerConfig(name="bad", transport="ws").validate()
@@ -390,12 +392,13 @@ def test_agentic_config_mcp_from_yaml_and_env(tmp_path: Path, monkeypatch: pytes
         encoding="utf-8",
     )
     cfg = AgenticConfig.load(conf)
-    assert cfg.mcp.enabled is False and cfg.mcp.tool_prefix == "mcp_"
+    assert cfg.mcp.enabled is False
+    assert not hasattr(cfg.mcp, "tool_prefix")
     assert [s.name for s in cfg.mcp.servers] == ["local"]
     assert cfg.mcp.servers[0].command == "python"
 
     monkeypatch.setenv("KAT_AGENTIC_MCP_ENABLED", "1")
-    monkeypatch.setenv("KAT_AGENTIC_MCP_TOOL_PREFIX", "mcp_")
+    monkeypatch.setenv("KAT_AGENTIC_MCP_TOOL_PREFIX", "ignored-legacy")
     monkeypatch.setenv("KAT_AGENTIC_MCP_SERVERS", json.dumps({
         "remote": {"transport": "http", "url": "http://127.0.0.1:8899/mcp"},
     }))
@@ -429,27 +432,30 @@ def test_manager_registers_prefixed_tools_and_strips_prefix_on_call(tmp_path: Pa
     try:
         assert manager.connect_all() == 2
         assert manager.connect_all() == 2  # 幂等
-        assert registry.mcp_tool_names() == ["mcp_add", "mcp_get_order"]
-        add_spec = registry.get("mcp_add")
+        # 对外名称即远端原名；内部注册键仍保留 mcp_ 前缀约定，不对用户暴露
+        assert registry.mcp_tool_names() == ["add", "get_order"]
+        add_spec = registry.get("add")
         assert add_spec is not None and add_spec.is_mcp
+        assert add_spec.name == "mcp_add" and add_spec.exposed_name == "add"
         assert add_spec.mcp_tool_name == "add" and add_spec.mcp_server == "demo"
         assert add_spec.remote_tool_name == "add"
-        schema = registry.list_schemas(["mcp_add"])[0]
-        assert schema["name"] == "mcp_add" and "parameters" in schema
+        schema = registry.list_schemas(["add"])[0]
+        assert schema["name"] == "add" and "parameters" in schema
 
-        # 真正调用前剥离 mcp_ 前缀，远端收到的是 add
-        assert registry.call("mcp_add", {"a": 2, "b": 3}) == "5"
+        # 对外用远端原名调用，远端收到的同样是 add
+        assert registry.call("add", {"a": 2, "b": 3}) == "5"
         assert clients[0].initialized is True
         assert clients[0].tool_calls == [("add", {"a": 2, "b": 3})]
 
         summary = manager.summary()
         assert summary["enabled"] is True
-        assert summary["tools"] == ["mcp_add", "mcp_get_order"]
+        assert "tool_prefix" not in summary
+        assert summary["tools"] == ["add", "get_order"]
         assert manager.status()[0]["status"] == "connected"
-        assert manager.status()[0]["tools"] == ["mcp_add", "mcp_get_order"]
+        assert manager.status()[0]["tools"] == ["add", "get_order"]
     finally:
         manager.close()
-    assert registry.mcp_tool_names() == [] and registry.get("mcp_add") is None
+    assert registry.mcp_tool_names() == [] and registry.get("add") is None
 
 
 def test_mcp_tool_business_error_is_not_retried(tmp_path: Path) -> None:
@@ -465,17 +471,17 @@ def test_mcp_tool_business_error_is_not_retried(tmp_path: Path) -> None:
     try:
         manager.connect_all()
         with pytest.raises(MCPToolError):
-            registry.call("mcp_get_order", {"order_id": "MISSING"})
+            registry.call("get_order", {"order_id": "MISSING"})
         # 业务错误（isError）只调用一次，不做指数退避重试
         assert len(client.tool_calls) == 1
     finally:
         manager.close()
 
 
-def test_manager_prefix_conflict_custom_prefix_and_failure_soft(tmp_path: Path) -> None:
+def test_manager_conflict_and_failure_soft(tmp_path: Path) -> None:
     cfg = _runtime_cfg(tmp_path)
     registry = ToolRegistry(cfg)
-    registry.register("mcp_add", "本地同名工具", lambda: "local")
+    registry.register("add", "本地同名工具", lambda: "local")
 
     def client_factory(server_cfg: MCPServerConfig) -> RecordingInMemoryClient:
         if server_cfg.name == "bad":
@@ -485,7 +491,7 @@ def test_manager_prefix_conflict_custom_prefix_and_failure_soft(tmp_path: Path) 
     manager = MCPManager(
         MCPConfig(enabled=True, fail_fast=False, servers=[
             MCPServerConfig(name="demo", command="python"),
-            MCPServerConfig(name="custom", command="python", prefix="srv_"),
+            MCPServerConfig(name="second", command="python"),
             MCPServerConfig(name="bad", command="python"),
         ]),
         registry,
@@ -493,25 +499,27 @@ def test_manager_prefix_conflict_custom_prefix_and_failure_soft(tmp_path: Path) 
     )
     try:
         total = manager.connect_all()
-        # demo 的 mcp_add 冲突被跳过，其余 3 个注册；custom 使用自定义前缀得到 4 个
-        assert total == 7
-        assert registry.get("mcp_add").description == "本地同名工具"  # type: ignore[union-attr]
-        assert "srv_add" in registry.mcp_tool_names() and "mcp_echo" in registry.mcp_tool_names()
+        # demo 的 add 与本地 add 重名被跳过，其余 3 个注册；
+        # second 的远端工具名与 demo 已暴露的重名，全部跳过
+        assert total == 3
+        assert registry.get("add").description == "本地同名工具"  # type: ignore[union-attr]
+        assert registry.mcp_tool_names() == ["echo", "get_order", "current_time"]
         status = {s["name"]: s for s in manager.status()}
         assert status["bad"]["status"] == "error" and "connect boom" in status["bad"]["error"]
         assert status["demo"]["status"] == "connected"
+        assert status["second"]["tools"] == []
     finally:
         manager.close()
 
 
-def test_mcp_permission_rules_use_prefixed_name() -> None:
+def test_mcp_permission_rules_use_exposed_remote_name() -> None:
     manager = PermissionManager(PermissionConfig(
-        enabled=True, mode="default", allow=["mcp_add"], deny=["mcp_drop"],
+        enabled=True, mode="default", allow=["add"], deny=["drop"],
     ))
-    assert manager.check("mcp_add", {})[0] is True
-    assert manager.check("mcp_drop", {})[0] is False
+    assert manager.check("add", {})[0] is True
+    assert manager.check("drop", {})[0] is False
     # 未匹配规则且有 ask 默认 → 无审批通道时拒绝
-    assert manager.check("mcp_echo", {})[0] is False
+    assert manager.check("echo", {})[0] is False
 
 
 # ---------------------------------------------------------------------------
@@ -521,10 +529,10 @@ def test_runtime_exposes_mcp_tools_and_executes_without_prefix(tmp_path: Path) -
     cfg = _runtime_cfg(tmp_path)
     cfg.mcp = MCPConfig(enabled=True, servers=[MCPServerConfig(name="demo", command="python")])
     registry = ToolRegistry(cfg)
-    registry.register("echo", "本地回声", lambda text: "local:" + text)
+    registry.register("local_echo", "本地回声", lambda text: "local:" + text)
     llm = ScriptedLLM([
         LLMResponse(content="", tool_calls=[
-            ToolCall(id="call_mcp", name="mcp_echo", arguments={"text": "hi from llm"})
+            ToolCall(id="call_mcp", name="echo", arguments={"text": "hi from llm"})
         ]),
         LLMResponse(content="MCP 工具返回 hi from llm"),
     ])
@@ -533,15 +541,16 @@ def test_runtime_exposes_mcp_tools_and_executes_without_prefix(tmp_path: Path) -
     runtime = AgentRuntime(cfg, registry, llm, [], mcp_manager=manager)
     try:
         assert client.initialized is True
-        assert registry.mcp_tool_names() == ["mcp_add", "mcp_echo", "mcp_get_order", "mcp_current_time"]
-        result = runtime.run("请调用 mcp_echo", session_id="sess_mcp_test", request_id="req_mcp_test")
+        assert registry.mcp_tool_names() == ["add", "echo", "get_order", "current_time"]
+        result = runtime.run("请调用 echo", session_id="sess_mcp_test", request_id="req_mcp_test")
 
         assert result.answer == "MCP 工具返回 hi from llm"
-        assert result.selected_tools == ["echo", "mcp_add", "mcp_echo", "mcp_get_order", "mcp_current_time"]
-        # 工具 schema 作为普通工具一起传给模型，名字带 mcp_ 前缀
+        assert result.selected_tools == ["local_echo", "add", "echo", "get_order", "current_time"]
+        # 工具 schema 作为普通工具一起传给模型，对外名称即远端原名（不暴露内部 mcp_ 前缀）
         schema_names = [s["name"] for s in llm.schemas]
-        assert schema_names == ["echo", "mcp_add", "mcp_echo", "mcp_get_order", "mcp_current_time"]
-        # 真正执行时剥离 mcp_ 前缀调用远端 echo
+        assert schema_names == ["local_echo", "add", "echo", "get_order", "current_time"]
+        assert all(not n.startswith("mcp_") for n in schema_names)
+        # 执行时按远端原名调用 MCP Server 的 echo
         assert client.tool_calls == [("echo", {"text": "hi from llm"})]
         tool_messages = [m for m in result.messages if m.get("role") == "tool"]
         assert len(tool_messages) == 1 and tool_messages[0]["content"] == "hi from llm"
@@ -565,8 +574,8 @@ def test_runtime_keeps_mcp_tools_when_skill_declares_other_tools(tmp_path: Path)
         result = runtime.run("查询订单物流")
         assert "local_tool" in result.selected_tools
         # 即使 skill 限定了工具列表，MCP 工具仍作为普通工具传给模型
-        assert "mcp_get_order" in result.selected_tools
-        assert "mcp_get_order" in [s["name"] for s in llm.schemas]
+        assert "get_order" in result.selected_tools
+        assert "get_order" in [s["name"] for s in llm.schemas]
     finally:
         manager.close()
 
@@ -587,7 +596,7 @@ def test_runtime_auto_connects_mcp_from_config_and_closes(tmp_path: Path) -> Non
     runtime2 = AgentRuntime(cfg, registry2, ScriptedLLM([]), [])
     try:
         assert runtime2.mcp is not None
-        assert "mcp_add" in registry2.mcp_tool_names()
+        assert "add" in registry2.mcp_tool_names()
         server_client = runtime2.mcp._clients["demo"]
         proc = server_client._proc
     finally:
@@ -629,8 +638,9 @@ def test_cli_mcp_command_config_and_connect(tmp_path: Path, capsys) -> None:
     data = json.loads(capsys.readouterr().out)
     server = data["servers"][0]
     assert server["status"] == "connected"
-    assert server["tools"] == ["mcp_add", "mcp_echo", "mcp_get_order", "mcp_current_time"]
+    assert server["tools"] == ["add", "echo", "get_order", "current_time"]
     assert data["tools"] == server["tools"]
+    assert "tool_prefix" not in data
 
 
 def test_interactive_slash_mcp(tmp_path: Path, capsys) -> None:

@@ -9,8 +9,9 @@
 - **多轮交互终端**：启动直接进入终端，自然语言即多轮会话；回答 token 级流式输出（首 token 即打印，`--no-stream` / `KAT_AGENTIC_STREAM=0` 可关闭）；启动时可选择续接历史 session 或新建，其他能力统一 `/cmd`（`/skills`、`/sessions`、`/model`、`/stat`、`/traces` 等）。
 - **用户配置根目录 `~/.kat`**：配置、技能、日志与 SQLite 库默认落在 `~/.kat/`（`conf.yaml` / `skills/` / `logs/` / `db/agentic.sqlite`），可用 `KAT_HOME` 覆盖；工作目录下的 `KAT.md` 对齐 Claude Code 的 `CLAUDE.md`，以 `<system-reminder>` 注入 system prompt 之后、所有对话历史之前的第一条 user 消息。
 - **完整 RAG 链路**：意图路由（规则/缓存/小模型）、精准与向量语义缓存、多轮指代消解、BM25 + 向量混合召回 + RRF + 模型精排、Small-to-Big、CRAG 自反思。
-- **LangGraph ReAct Harness**：Top-K 动态加载 Skills/Tools/Memory；内置遵循 MCP 协议的 Server/Client，`AGENTIC.mcp` 配置 stdio / HTTP MCP Server，远端工具以 `mcp_<tool_name>` 注册为普通 Tool 传给模型，执行前自动剥离 `mcp_` 前缀再调用；工具并发保序执行、超时与指数退避重试。
+- **LangGraph ReAct Harness**：Top-K 动态加载 Skills/Tools/Memory；内置遵循 MCP 协议的 Server/Client，`AGENTIC.mcp` 配置 stdio / HTTP MCP Server，远端工具以远端原名注册为普通 Tool 传给模型并调用；工具并发保序执行、超时与指数退避重试。
 - **主备模型容错**：`fallback_model` / `fallbacks` 配置备用模型，主模型限流或失败自动切换（流式调用在尚未输出 token 时同样自动切换 backup）；`/model` 会话内切换模型，`/stat` 按次记录并合计 token 消耗（`usage.jsonl`）。
+- **Claude 风格内置工具**：对齐 Claude Code 的 `Read / Write / Edit / Glob / Grep / Bash / WebFetch / WebSearch / TaskCreate / TaskGet / TaskList / TaskUpdate / TodoWrite / AskUserQuestion`，由权限层统一管控（只读自动放行，写文件 / 命令 / 联网默认审批）；
 - **执行前权限审批**：对齐 Claude Code 的 `default / auto / plan / ask / deny` 模式与 `allow / ask / deny` 规则组；基于 LangGraph `interrupt()` 暂停检查点、多工具合并为一次统一审批，`Command(resume=...)` 从检查点现场恢复（不重跑已执行步骤），并支持 `history/resume/time_travel` 时光旅行。
 - **会话与可观测**：会话目录综合当前会话 + SQLite 记忆 + 日志；按 session 分目录日志且每条带 `session_id`；`agent_io.jsonl` 完整记录每次 LLM 召回的 messages/响应与工具执行前后入参；本地 LangSmith 兼容 Run 树与 Web UI（默认 `127.0.0.1`，不上传云端）。
 

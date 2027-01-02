@@ -8,7 +8,6 @@
 AGENTIC:
   mcp:
     enabled: true
-    tool_prefix: mcp_         # MCP 工具统一前缀，默认 mcp_
     fail_fast: false          # true 时任一 server 连接失败即抛错
     servers:
       demo:
@@ -39,6 +38,10 @@ from typing import Any
 
 SUPPORTED_TRANSPORTS = ("stdio", "http")
 
+# MCP 工具在 ToolRegistry 内部注册键的统一前缀（内部约定，不对外配置/展示；
+# 对外暴露给模型、CLI 与权限规则的名称始终是远端工具原名）。
+MCP_TOOL_PREFIX = "mcp_"
+
 
 def _as_str_list(value: Any) -> list[str]:
     if value is None:
@@ -66,7 +69,6 @@ class MCPServerConfig:
     cwd: str = ""
     url: str = ""
     headers: dict[str, str] = field(default_factory=dict)
-    prefix: str = ""
     enabled: bool = True
     timeout: float = 30.0
     tool_allowlist: list[str] = field(default_factory=list)
@@ -79,9 +81,6 @@ class MCPServerConfig:
         cmd = " ".join([self.command, *self.args]).strip()
         return f"stdio:{cmd}" if cmd else ""
 
-    def effective_prefix(self, default: str = "mcp_") -> str:
-        return self.prefix if self.prefix != "" else default
-
     def as_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
@@ -92,7 +91,6 @@ class MCPServerConfig:
             "cwd": self.cwd,
             "url": self.url,
             "headers": dict(self.headers),
-            "prefix": self.prefix,
             "enabled": self.enabled,
             "timeout": self.timeout,
             "tool_allowlist": list(self.tool_allowlist),
@@ -101,7 +99,7 @@ class MCPServerConfig:
 
     @classmethod
     def from_dict(cls, name: str, data: dict[str, Any], *,
-                  default_prefix: str = "", default_timeout: float = 30.0) -> "MCPServerConfig":
+                  default_timeout: float = 30.0) -> "MCPServerConfig":
         data = dict(data or {})
         transport = str(data.get("transport") or data.get("type") or "").strip().lower()
         if not transport:
@@ -139,7 +137,6 @@ class MCPServerConfig:
             cwd=str(data.get("cwd") or ""),
             url=str(data.get("url") or "").strip(),
             headers=_as_str_map(data.get("headers")),
-            prefix=str(data.get("prefix") if data.get("prefix") is not None else data.get("tool_prefix") or default_prefix),
             enabled=bool(data.get("enabled", True)),
             timeout=timeout,
             tool_allowlist=_as_str_list(data.get("tool_allowlist")),
@@ -162,7 +159,6 @@ class MCPServerConfig:
 @dataclass
 class MCPConfig:
     enabled: bool = True
-    tool_prefix: str = "mcp_"
     fail_fast: bool = False
     servers: list[MCPServerConfig] = field(default_factory=list)
 
@@ -175,7 +171,6 @@ class MCPConfig:
     def as_dict(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
-            "tool_prefix": self.tool_prefix,
             "fail_fast": self.fail_fast,
             "servers": [s.as_dict() for s in self.servers],
         }
@@ -185,7 +180,6 @@ class MCPConfig:
         if not isinstance(data, dict):
             return cls()
         enabled = bool(data.get("enabled", True))
-        tool_prefix = str(data.get("tool_prefix") or data.get("prefix") or "mcp_")
         fail_fast = bool(data.get("fail_fast", False))
         raw_servers = (
             data.get("servers")
@@ -210,12 +204,11 @@ class MCPConfig:
                     continue
                 items.append((name, spec))
         servers = [
-            MCPServerConfig.from_dict(name, spec, default_prefix="", default_timeout=30.0)
+            MCPServerConfig.from_dict(name, spec, default_timeout=30.0)
             for name, spec in items
         ]
         return cls(
             enabled=enabled,
-            tool_prefix=tool_prefix,
             fail_fast=fail_fast,
             servers=servers,
         )

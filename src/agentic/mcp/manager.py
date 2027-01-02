@@ -1,12 +1,13 @@
 # Copyright (c) 2026 Kat Tech
 # SPDX-License-Identifier: Apache-2.0
-"""MCP Server 连接管理：握手、拉取工具清单并注册为 ``mcp_<tool_name>``。
+"""MCP Server 连接管理：握手、拉取工具清单并注册远端工具。
 
 职责边界：
 - 读取 :class:`MCPConfig`，逐个连接启用的 MCP Server；
-- ``tools/list`` 结果转换为 ToolRegistry 的 ToolSpec（工具名加统一前缀）；
+- ``tools/list`` 结果转换为 ToolRegistry 的 ToolSpec：对外名称即远端工具原名，
+  内部注册键沿用 ``mcp_<tool_name>`` 约定（仅内部使用，不配置、不对外暴露）；
 - 把远端工具的真实名称、所属 server、客户端句柄写入 ToolSpec，
-  执行时由 ToolRegistry 剥离前缀并调用对应 MCP Server；
+  执行时向对应 MCP Server 发起 ``tools/call``；
 - 退出时关闭所有连接（同时注册 atexit 兜底）。
 """
 
@@ -20,7 +21,7 @@ from typing import Any, Callable
 
 from ..observability import emit
 from .client import BaseMCPClient, create_mcp_client, track_client
-from .config import MCPConfig, MCPServerConfig
+from .config import MCP_TOOL_PREFIX, MCPConfig, MCPServerConfig
 
 logger = logging.getLogger(__name__)
 
@@ -146,7 +147,6 @@ class MCPManager:
         client: BaseMCPClient,
         raw_tools: list[dict[str, Any]],
     ) -> list[str]:
-        prefix = server_cfg.effective_prefix(self.config.tool_prefix or "mcp_")
         allow = set(server_cfg.tool_allowlist or [])
         deny = set(server_cfg.tool_denylist or [])
         registered: list[str] = []
@@ -158,9 +158,10 @@ class MCPManager:
                 continue
             if remote_name in deny:
                 continue
-            full_name = f"{prefix}{remote_name}"
-            if self.registry.get(full_name) is not None:
-                logger.warning("MCP tool '%s' conflicts with an existing tool; skipped", full_name)
+            full_name = f"{MCP_TOOL_PREFIX}{remote_name}"
+            # 对外名称即远端原名：与已有本地工具/其他 MCP 工具重名时跳过，不覆盖
+            if self.registry.has(remote_name) or self.registry.get(full_name) is not None:
+                logger.warning("MCP tool '%s' conflicts with an existing tool; skipped", remote_name)
                 continue
             description = str(tool.get("description") or f"MCP tool {remote_name} from {server_cfg.name}")
             schema = tool.get("inputSchema") or tool.get("input_schema") or {
@@ -178,13 +179,14 @@ class MCPManager:
                 mcp_endpoint=server_cfg.endpoint,
             )
             info = {
-                "name": full_name,
+                "name": remote_name,
                 "remote_name": remote_name,
+                "internal_name": full_name,
                 "server": server_cfg.name,
                 "description": description,
             }
             self._tool_info[full_name] = info
-            registered.append(full_name)
+            registered.append(remote_name)
         return registered
 
     # ---------- 状态与关闭 ----------
@@ -204,7 +206,7 @@ class MCPManager:
                         "status": "configured",
                         "transport": server_cfg.transport,
                         "endpoint": server_cfg.endpoint,
-                        "tools": [n for n, i in self._tool_info.items() if i["server"] == server_cfg.name],
+                        "tools": [i["name"] for i in self._tool_info.values() if i["server"] == server_cfg.name],
                         "error": "",
                     })
             for name, st in self._server_status.items():
@@ -216,9 +218,8 @@ class MCPManager:
         with self._lock:
             return {
                 "enabled": bool(self.config.enabled),
-                "tool_prefix": self.config.tool_prefix,
                 "servers": self.status(),
-                "tools": list(self._tool_info),
+                "tools": [i["name"] for i in self._tool_info.values()],
             }
 
     def tool_info(self) -> list[dict[str, Any]]:

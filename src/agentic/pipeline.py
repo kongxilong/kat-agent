@@ -20,7 +20,14 @@ from typing import Any
 
 from .config import AgenticConfig
 from .db_log import configure_db_query_log
-from .harness import AgentRuntime, Skill, ToolRegistry, load_skills, render_transcript
+from .harness import (
+    AgentRuntime,
+    Skill,
+    ToolRegistry,
+    load_skills,
+    register_builtin_tools,
+    render_transcript,
+)
 from .harness.self_tools import register_self_tools
 from .knowledge import (
     CRAGReflector,
@@ -99,6 +106,7 @@ class AgenticPipeline:
         self.memory = MemoryManager(self.cfg, self.store, embedder=self.retriever.embedder)
 
         self.registry = ToolRegistry(self.cfg, self.store)
+        self._ask_user_handler: Any = None
         register_knowledge_tools(
             self.registry, ingestor=self.ingestor, retriever=self.retriever, crag=self.crag
         )
@@ -112,6 +120,14 @@ class AgenticPipeline:
             skills_provider=lambda: self.skills,
             permissions=self.permissions,
         )
+        # Claude 风格内置工具（Read/Write/Edit/Glob/Grep/Bash/WebFetch/WebSearch/任务族/AskUserQuestion）
+        if getattr(self.cfg, "builtin_tools_enabled", True):
+            register_builtin_tools(
+                self.registry,
+                self.cfg,
+                llm=self.llm,
+                ask_user=self._ask_user,
+            )
         self.runtime = AgentRuntime(
             self.cfg, self.registry, self.llm, self.skills, permissions=self.permissions
         )
@@ -119,6 +135,17 @@ class AgenticPipeline:
     def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
         """供 CLI/服务注入交互式审批回调，与 runtime 共享同一个权限闸门。"""
         self.permissions.set_approval_handler(handler)
+
+    def set_ask_user_handler(self, handler: Any) -> None:
+        """供 CLI/服务注入 AskUserQuestion 交互回调 ``(questions) -> {question: answer}``。"""
+        self._ask_user_handler = handler
+
+    def _ask_user(self, questions: list[dict[str, Any]]) -> Any:
+        """AskUserQuestion 的桥接：未注入交互通道时返回 None（工具会提示改用文字提问）。"""
+        handler = self._ask_user_handler
+        if handler is None:
+            return None
+        return handler(questions)
 
     @property
     def mcp(self) -> Any:

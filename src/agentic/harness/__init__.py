@@ -1,5 +1,12 @@
 # Copyright (c) 2026 Kat Tech
 # SPDX-License-Identifier: Apache-2.0
+from .builtin_tools import (
+    BUILTIN_READ_ONLY_TOOLS,
+    BUILTIN_TOOL_NAMES,
+    FetchedPage,
+    TaskStore,
+    register_builtin_tools,
+)
 from .context import ContextBudget, ContextManager, ContextResult, count_messages_tokens, estimate_tokens
 from .interrupt import InterruptController
 from .permissions import (
@@ -26,6 +33,8 @@ __all__ = [
     "PermissionManager", "PermissionMode",
     "Skill", "load_skills", "select_top_k",
     "SELF_TOOL_NAMES", "register_self_tools",
+    "BUILTIN_TOOL_NAMES", "BUILTIN_READ_ONLY_TOOLS", "FetchedPage", "TaskStore",
+    "register_builtin_tools",
     "ToolRegistry", "ToolSpec", "make_tool_result", "MCP_TOOL_PREFIX", "strip_mcp_prefix",
     "Spinner", "DEFAULT_EVENT_MESSAGES",
 ]

@@ -39,7 +39,7 @@ with LocalStore(cfg.db_path) as store:
     print(rt.run("北京今天多少度？").answer)
 ```
 
-`@registry.tool` 自动从类型注解推断 JSON Schema 并做参数校验；调用失败时指数退避重试（默认 3 次，退避基数 0.5s），每次写 `tool_audit` 表。也可用 `registry.register(...)` 显式传 `parameters`；远端 MCP 工具由 `AGENTIC.mcp` 配置自动接入（以 `mcp_<tool_name>` 注册、调用前剥离前缀），详见 [09 · MCP Server、配置与 Runtime 接入](09-mcp.md)。
+`@registry.tool` 自动从类型注解推断 JSON Schema 并做参数校验；调用失败时指数退避重试（默认 3 次，退避基数 0.5s），每次写 `tool_audit` 表。也可用 `registry.register(...)` 显式传 `parameters`；远端 MCP 工具由 `AGENTIC.mcp` 配置自动接入（对外以远端原名注册，与本地工具统一契约），详见 [09 · MCP Server、配置与 Runtime 接入](09-mcp.md)。
 
 ## Agent 自省工具（了解自己）
 
@@ -53,6 +53,10 @@ with LocalStore(cfg.db_path) as store:
 | `agent_status` | 回答「现在是什么模式 / 模式怎么配置」：返回 `permissions.summary()`（当前模式、是否启用、审批通道、自定义规则、会话放行表、可选模式）、`how_to_configure` 配置方式以及运行时参数（模型、流式、max_steps、技能数、工具数、记忆参数等） | — |
 
 文档根目录解析顺序：`KAT_AGENTIC_DOCS_DIR` → 包路径向上回溯找到含 `docs/` 或 `README.md` 的目录 → 当前工作目录；`register_self_tools(registry, cfg, skills_provider=..., permissions=..., docs_root=...)` 也可显式传入。
+
+## Claude 风格内置工具
+
+`register_builtin_tools()`（`src/agentic/harness/builtin_tools.py`）注册 14 个对齐 Claude Code 的内置工具：`Read`、`Write`、`Edit`、`Glob`、`Grep`、`Bash`、`WebFetch`、`WebSearch`、`TaskCreate`、`TaskGet`、`TaskList`、`TaskUpdate`、`TodoWrite`、`AskUserQuestion`。`AgenticPipeline` 在 `AGENTIC.builtin_tools_enabled=true`（默认）时自动注册，`AgentRuntime` 在未显式限定 `tool_names` 时自动附加给模型；`Read`/`Glob`/`Grep`/任务族/`AskUserQuestion` 为只读自动放行，`Write`/`Edit`/`Bash`/`WebFetch`/`WebSearch` 默认需审批。`workspace` 指定文件与命令的工作根目录（默认进程当前目录）。详见 [10 · Claude 风格内置工具](10-builtin-tools.md)。
 
 ## Prompt 模板目录
 

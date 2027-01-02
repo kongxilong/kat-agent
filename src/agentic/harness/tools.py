@@ -24,12 +24,11 @@ from typing import Annotated, Any, Callable, Dict, List, Literal, Mapping, Seque
 
 from ..config import AgenticConfig
 from ..io_log import record_io
+from ..mcp.config import MCP_TOOL_PREFIX
 from ..observability import emit, get_reporter
 from ..storage import LocalStore
 
 logger = logging.getLogger(__name__)
-
-MCP_TOOL_PREFIX = "mcp_"
 
 
 def strip_mcp_prefix(name: str) -> str:
@@ -51,6 +50,8 @@ class ToolSpec:
     mcp_client: Any = None
     mcp_tool_name: str = ""
     mcp_server: str = ""
+    # 单次调用超时（秒）；0 表示沿用 cfg.tool_timeout（Bash/Web 等慢工具可单独放宽）
+    timeout: float = 0.0
 
     @property
     def is_mcp(self) -> bool:
@@ -64,9 +65,17 @@ class ToolSpec:
         """MCP 远端工具真实名称：显式记录优先，否则剥离 mcp_ 前缀。"""
         return self.mcp_tool_name or strip_mcp_prefix(self.name)
 
+    @property
+    def exposed_name(self) -> str:
+        """对外暴露的工具名（模型 / CLI / list_tools / 权限规则）：MCP 工具用远端原名。
+
+        内部注册键（``self.name``）仍沿用 ``mcp_`` 前缀约定，仅用于内部区分与适配。
+        """
+        return self.remote_tool_name if self.is_mcp else self.name
+
     def as_schema(self) -> dict[str, Any]:
         return {
-            "name": self.name,
+            "name": self.exposed_name,
             "description": self.description,
             "parameters": self.parameters,
             "keywords": self.keywords,
@@ -91,6 +100,7 @@ class ToolRegistry:
         mcp_client: Any = None,
         mcp_tool_name: str = "",
         mcp_server: str = "",
+        timeout: float = 0.0,
     ) -> ToolSpec:
         if parameters is None and fn is not None:
             parameters = _infer_schema(fn)
@@ -99,6 +109,7 @@ class ToolRegistry:
             parameters=parameters or {"type": "object", "properties": {}},
             keywords=keywords or [], fn=fn, mcp_endpoint=mcp_endpoint,
             mcp_client=mcp_client, mcp_tool_name=mcp_tool_name, mcp_server=mcp_server,
+            timeout=timeout,
         )
         self._tools[name] = spec
         return spec
@@ -107,8 +118,12 @@ class ToolRegistry:
         return self._tools.pop(name, None) is not None
 
     def mcp_tool_names(self) -> list[str]:
-        """已注册的 MCP 工具名（带 mcp_ 前缀）。"""
-        return [n for n, spec in self._tools.items() if spec.is_mcp]
+        """已注册的 MCP 工具对外名（远端原名，不含内部 mcp_ 前缀）。"""
+        return [spec.exposed_name for spec in self._tools.values() if spec.is_mcp]
+
+    def tool_names(self) -> list[str]:
+        """全部工具的对外名称（本地工具原名，MCP 工具远端原名）。"""
+        return [spec.exposed_name for spec in self._tools.values()]
 
     def register_mcp(
         self,
@@ -124,13 +139,15 @@ class ToolRegistry:
     ) -> ToolSpec:
         """注册远端 MCP 工具。
 
-        ``name`` 为暴露给模型的工具名（约定以 ``mcp_`` 开头）；
-        执行时剥离前缀得到 ``tool_name`` 再向 MCP Server 发起 ``tools/call``。
+        ``name`` 可传远端原名（如 ``echo``）或沿用内部约定的 ``mcp_echo``；
+        对外暴露名始终是远端原名（``tool_name`` 优先），内部注册键统一为 ``mcp_<远端名>``，
+        执行时按远端原名向 MCP Server 发起 ``tools/call``。
         未提供 ``client`` 且 ``endpoint`` 为空时，调用会给出明确错误。
         """
         resolved_tool = tool_name or strip_mcp_prefix(name)
+        internal_name = f"{MCP_TOOL_PREFIX}{resolved_tool}"
         return self.register(
-            name, description, None, parameters=parameters,
+            internal_name, description, None, parameters=parameters,
             keywords=keywords, mcp_endpoint=endpoint, mcp_client=client,
             mcp_tool_name=resolved_tool, mcp_server=server,
         )
@@ -148,19 +165,41 @@ class ToolRegistry:
 
     tool = decorator
 
+    def _resolve(self, name: str) -> ToolSpec | None:
+        """按对外名称（或内部控制名）解析工具，对外名称优先匹配。"""
+        spec = self._tools.get(name)
+        if spec is not None and spec.exposed_name == name:
+            return spec
+        for existing in self._tools.values():
+            if existing.exposed_name == name:
+                return existing
+        return spec
+
     def get(self, name: str) -> ToolSpec | None:
-        return self._tools.get(name)
+        return self._resolve(name)
+
+    def has(self, name: str) -> bool:
+        return self._resolve(name) is not None
 
     def list_schemas(self, names: list[str] | None = None) -> list[dict[str, Any]]:
-        chosen = names if names is not None else list(self._tools)
-        return [self._tools[n].as_schema() for n in chosen if n in self._tools]
+        if names is None:
+            return [spec.as_schema() for spec in self._tools.values()]
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for n in names:
+            spec = self._resolve(n)
+            if spec is not None and spec.name not in seen:
+                seen.add(spec.name)
+                out.append(spec.as_schema())
+        return out
 
     def call(self, name: str, arguments: dict[str, Any] | None = None) -> Any:
         """校验参数并调用工具，失败时指数退避重试（MCP 业务错误不重试）。"""
-        spec = self._tools.get(name)
+        spec = self._resolve(name)
         args = arguments or {}
         if spec is None:
             raise KeyError(f"Tool not registered: {name}")
+        name = spec.exposed_name
         self.validate_arguments(spec, args)
 
         max_retries = self.cfg.tool_retry_max
@@ -200,7 +239,7 @@ class ToolRegistry:
             try:
                 result = self._invoke_with_timeout(spec, args)
                 latency_ms = (time.perf_counter() - t0) * 1000
-                self._audit(spec.name, args, result, success=True, retries=attempt - 1,
+                self._audit(spec.exposed_name, args, result, success=True, retries=attempt - 1,
                             latency_ms=latency_ms)
                 io_out = record_io(
                     "tool_after",
@@ -260,7 +299,7 @@ class ToolRegistry:
                 break
         latency_ms = (time.perf_counter() - t0) * 1000
         retries_used = max(attempts_done - 1, 0)
-        self._audit(spec.name, args, f"ERROR: {last_err}", success=False, retries=retries_used,
+        self._audit(spec.exposed_name, args, f"ERROR: {last_err}", success=False, retries=retries_used,
                     latency_ms=latency_ms)
         emit(
             "tool_call_error",
@@ -282,19 +321,19 @@ class ToolRegistry:
         required = schema.get("required") or []
         missing = [k for k in required if k not in args or args[k] is None]
         if missing:
-            raise ValueError(f"Tool {spec.name} missing required args: {missing}")
+            raise ValueError(f"Tool {spec.exposed_name} missing required args: {missing}")
         types = {"string": str, "integer": int, "number": (int, float), "boolean": bool, "object": dict, "array": list}
         for k, v in args.items():
             if k in props:
                 expected = types.get(props[k].get("type"))
                 if expected and not isinstance(v, expected):
                     raise ValueError(
-                        f"Tool {spec.name} arg '{k}' expects {props[k].get('type')}, got {type(v).__name__}"
+                        f"Tool {spec.exposed_name} arg '{k}' expects {props[k].get('type')}, got {type(v).__name__}"
                     )
 
     def _invoke_with_timeout(self, spec: ToolSpec, args: dict[str, Any]) -> Any:
         """单次工具调用超时控制；超时会触发 call() 中的指数退避重试。"""
-        timeout = float(self.cfg.tool_timeout or 0)
+        timeout = float(spec.timeout or self.cfg.tool_timeout or 0)
         if timeout <= 0:
             return self._invoke(spec, args)
         from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError

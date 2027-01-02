@@ -25,10 +25,13 @@ LLM 容错与上下文窗口：
   AGENTIC.langsmith 控制本地优先的 LangSmith 兼容 Run 追踪与查看
   （KAT_AGENTIC_LANGSMITH_* 环境变量可覆盖，默认不上传云端）；
   AGENTIC.mcp 配置 MCP（Model Context Protocol）Server（stdio/http），
-  启动时连接并拉取工具，以 ``mcp_<tool_name>`` 前缀注册进 ToolRegistry 供模型调用
+  启动时连接并拉取工具，以远端原名注册进 ToolRegistry 供模型调用
   （KAT_AGENTIC_MCP_ENABLED / KAT_AGENTIC_MCP_SERVERS 环境变量可覆盖）；
   AGENTIC.kat_md_enabled / kat_md_path 控制工作目录 KAT.md 的项目指令注入
-  （对齐 Claude Code 的 CLAUDE.md，作为 system prompt 之后的第一条 user 消息）。
+  （对齐 Claude Code 的 CLAUDE.md，作为 system prompt 之后的第一条 user 消息）；
+  AGENTIC.builtin_tools_enabled / workspace 控制 Claude 风格内置工具
+  （Read/Write/Edit/Glob/Grep/Bash/WebFetch/WebSearch/任务族/AskUserQuestion）
+  是否注册，以及文件/命令工具的工作根目录（默认当前进程目录，KAT_AGENTIC_WORKSPACE 可覆盖）。
 """
 
 from __future__ import annotations
@@ -193,6 +196,10 @@ class AgenticConfig:
     kat_md_enabled: bool = True
     kat_md_path: str = ""  # 留空自动读取 <cwd>/KAT.md 与 ~/.kat/KAT.md
 
+    # Claude 风格内置工具（Read/Write/Edit/Glob/Grep/Bash/WebFetch/WebSearch/任务族/AskUserQuestion）
+    builtin_tools_enabled: bool = True
+    workspace: str = ""  # 文件与命令工具的工作根目录；留空使用进程当前工作目录
+
     # Harness
     max_steps: int = 8
     top_k_skills: int = 3  # 兼容保留：渐进式披露后技能目录全量展示，正文由 load_skill 按需加载
@@ -354,9 +361,6 @@ class AgenticConfig:
         if env_servers is not None:
             mcp_raw["servers"] = env_servers
         mcp_raw["enabled"] = _env_bool("KAT_AGENTIC_MCP_ENABLED", mcp_raw.get("enabled", True))
-        mcp_prefix = os.environ.get("KAT_AGENTIC_MCP_TOOL_PREFIX")
-        if mcp_prefix:
-            mcp_raw["tool_prefix"] = mcp_prefix
         mcp_cfg = MCPConfig.from_dict(mcp_raw)
 
         return cls(
@@ -364,6 +368,10 @@ class AgenticConfig:
             skills_dir=p("skills_dir", "skills"),
             kat_md_enabled=_env_bool("KAT_AGENTIC_KAT_MD_ENABLED", section.get("kat_md_enabled", True)),
             kat_md_path=str(g("kat_md_path", "")),
+            builtin_tools_enabled=_env_bool(
+                "KAT_AGENTIC_BUILTIN_TOOLS_ENABLED", section.get("builtin_tools_enabled", True)
+            ),
+            workspace=str(g("workspace", "")),
             embed_model=str(g("embed_model", "BAAI/bge-small-zh-v1.5")),
             embed_dim=_env_int("KAT_AGENTIC_EMBED_DIM", section.get("embed_dim", 512)),
             max_steps=_env_int("KAT_AGENTIC_MAX_STEPS", section.get("max_steps", 8)),

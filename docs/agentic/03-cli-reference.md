@@ -80,7 +80,7 @@ Tab 补全覆盖四类内容，均支持轻度拼写容错（Damerau-Levenshtein
 
 # MCP（Model Context Protocol）Server 配置与连接（详见 09-mcp.md）
 .venv/bin/python -m src.agentic.cli mcp                 # 当前配置摘要（不连接）
-.venv/bin/python -m src.agentic.cli mcp --connect       # 实际握手并列出 mcp_<tool> 工具
+.venv/bin/python -m src.agentic.cli mcp --connect       # 实际握手并列出已注册的远端工具
 .venv/bin/python -m src.agentic.cli mcp --json
 .venv/bin/python -m src.agentic.mcp.demo_server        # 启动内置演示 MCP Server（stdio）
 .venv/bin/python -m src.agentic.mcp.demo_server --transport http --port 8899

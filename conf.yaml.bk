@@ -1,0 +1,65 @@
+# BASIC_MODEL:
+#   base_url: https://api.deepseek.com
+#   model: "deepseek-flash"
+#   api_key: sk-fb680ea22a7d4dc0b1716a31bc5132b4
+#   temperature: 0.7
+#   token_limit: 200000
+#   max_retries: 3
+#   # Maximum number of retries for LLM calls
+#   max_retries: 3 
+
+
+# Kat Agentic RAG 配置（可选；不填使用内置默认值）
+AGENTIC:
+  db_path: data/agentic.sqlite
+  skills_dir: data/skills
+  # 运行日志：文本滚动日志 + JSONL 事件流（data/logs/agentic.log, agentic_events.jsonl）
+  log_enabled: true
+  log_dir: data/logs
+  log_level: INFO
+  log_json: false
+  log_console: false
+  log_preview_chars: 500
+  spinner: true   # 终端转圈动画（非 TTY 自动静默）
+  stream: true    # LLM token 级流式输出（逐字打印，--no-stream / KAT_AGENTIC_STREAM=0 关闭）
+  # 配置真实 OpenAI 兼容模型后，evaluate --quality ragas 会启用 RAGAS LLM 评判
+  LLM:
+    base_url: https://api.deepseek.com
+    api_key: sk-fb680ea22a7d4dc0b1716a31bc5132b4
+    model: deepseek-flash
+    temperature: 0.7
+    token_limit: 200000
+    max_retries: 3
+    # Maximum number of retries for LLM calls
+    max_retries: 3 
+  FALLBACK_LLM:
+    base_url: https://api.deepseek.com
+    api_key: sk-fb680ea22a7d4dc0b1716a31bc5132b4
+    model: deepseek-flash
+    temperature: 0.7
+    token_limit: 200000
+    max_retries: 3
+    # Maximum number of retries for LLM calls
+    max_retries: 3 
+  # MCP（Model Context Protocol）Server 配置：
+  # 启动时连接启用的 server，拉取 tools/list 并以 mcp_<tool_name> 前缀注册进 ToolRegistry；
+  # 模型调用 mcp_xxx 时自动剥离 mcp_ 前缀，向对应 MCP Server 发起 tools/call。
+  mcp:
+    enabled: false            # 改为 true 启用（或设环境变量 KAT_AGENTIC_MCP_ENABLED=1）
+    tool_prefix: mcp_
+    fail_fast: false          # true：任一 server 连接失败即抛错
+    servers:
+      demo:
+        transport: stdio
+        command: .venv/bin/python
+        args: ["-m", "src.agentic.mcp.demo_server"]
+        timeout: 30
+        # tool_allowlist: [add, echo]   # 非空时只暴露列出的远端工具（原始名）
+        # tool_denylist: [get_order]    # 屏蔽指定远端工具
+      # remote:
+      #   transport: http
+      #   url: http://127.0.0.1:8899/mcp
+      #   headers: {}
+
+
+CLI_MODE: auto

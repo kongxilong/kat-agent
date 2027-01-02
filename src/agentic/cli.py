@@ -13,6 +13,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import shlex
 import sys
 import warnings
@@ -250,7 +251,7 @@ def _build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("mcp", help="查看/连接 MCP Server 配置与工具（--connect 实际握手并列出工具）")
     _add_db_arg(s)
     s.add_argument("--conf", default=None, help="指定配置文件路径（默认 ~/.kat/conf.yaml）")
-    s.add_argument("--connect", action="store_true", help="实际连接各 MCP Server 并列出注册后的 mcp_<tool> 工具")
+    s.add_argument("--connect", action="store_true", help="实际连接各 MCP Server 并列出已注册的远端工具")
     s.add_argument("--json", action="store_true")
 
     s = sub.add_parser("init-db", help="初始化 SQLite 数据库（主库 + 追踪库，幂等；--reset 清空重建）")
@@ -413,7 +414,6 @@ def _mcp_config_summary(cfg: AgenticConfig) -> dict[str, Any]:
     """未实际连接时的 MCP 配置摘要（用于 /mcp 与 mcp 子命令展示）。"""
     return {
         "enabled": cfg.mcp.enabled,
-        "tool_prefix": cfg.mcp.tool_prefix,
         "fail_fast": cfg.mcp.fail_fast,
         "servers": [
             {
@@ -422,7 +422,6 @@ def _mcp_config_summary(cfg: AgenticConfig) -> dict[str, Any]:
                 "status": "configured" if s.enabled else "disabled",
                 "transport": s.transport,
                 "endpoint": s.endpoint,
-                "prefix": s.effective_prefix(cfg.mcp.tool_prefix),
                 "timeout": s.timeout,
                 "tool_allowlist": s.tool_allowlist,
                 "tool_denylist": s.tool_denylist,
@@ -439,7 +438,6 @@ def _print_mcp_summary(cfg: AgenticConfig, summary: dict[str, Any],
                        say: Callable[[Any], None] = print) -> None:
     servers = summary.get("servers") or []
     say(f"[mcp] enabled={summary.get('enabled', cfg.mcp.enabled)} | "
-        f"tool_prefix={summary.get('tool_prefix', cfg.mcp.tool_prefix)} | "
         f"servers={len(servers)} | tools={len(summary.get('tools') or [])}")
     if not servers:
         say("  未配置 MCP Server：在 conf.yaml 的 AGENTIC.mcp.servers 中添加，"
@@ -948,7 +946,7 @@ _INTERACTIVE_HELP = """\
          /tables            列出所有数据表
          /stats             查看库统计
          /init-db           初始化/升级 SQLite 库（幂等；--reset 仅命令行可用）
-         /mcp [--connect]   查看 MCP Server 配置 / 实际连接并列出 mcp_<tool> 工具
+         /mcp [--connect]   查看 MCP Server 配置 / 实际连接并列出已注册的远端工具
          /ingest <路径>     知识入库 [--mode --dept --hyde]
          /maintain          记忆整理 [--min-retrievability]
          /demo              运行端到端演示
@@ -1073,6 +1071,56 @@ class _ApprovalBridge:
         finally:
             if sp is not None and getattr(sp, "_enabled", False):
                 sp.start("正在理解问题…")
+
+    def ask_user(self, questions: list[dict[str, Any]]) -> dict[str, Any]:
+        """AskUserQuestion 的终端交互：展示选项并读取序号或自定义回答。"""
+        sp = self.spinner_box.get("current")
+        if sp is not None:
+            sp.stop()
+        answers: dict[str, Any] = {}
+        try:
+            for q in questions or []:
+                qtext = str(q.get("question") or "").strip()
+                if not qtext:
+                    continue
+                header = str(q.get("header") or "").strip()
+                options = list(q.get("options") or [])
+                title = f"[提问]{(' ' + header) if header else ''} {qtext}"
+                self.say(_color(f"\n{title}", _Ansi.CYAN))
+                for i, opt in enumerate(options, 1):
+                    desc = str(opt.get("description") or "").strip()
+                    suffix = f" - {desc}" if desc else ""
+                    self.say(f"  {i}. {opt.get('label', '')}{suffix}")
+                multi = bool(q.get("multiSelect", False))
+                hint = (
+                    "  可多选（逗号分隔序号），或直接输入自定义回答: "
+                    if multi else "  输入序号选择，或直接输入自定义回答: "
+                )
+                try:
+                    raw = self.read(_color(hint, _Ansi.CYAN)).strip()
+                except (EOFError, KeyboardInterrupt):
+                    answers[qtext] = "（用户未回答）"
+                    continue
+                if not raw:
+                    answers[qtext] = "（用户未回答）"
+                    continue
+                if multi:
+                    picks: list[str] = []
+                    customs: list[str] = []
+                    for part in [x.strip() for x in re.split(r"[,，\s]+", raw) if x.strip()]:
+                        if part.isdigit() and 1 <= int(part) <= len(options):
+                            picks.append(str(options[int(part) - 1].get("label", "")))
+                        else:
+                            customs.append(part)
+                    answers[qtext] = ", ".join(picks + customs) if (picks or customs) else raw
+                elif raw.isdigit() and 1 <= int(raw) <= len(options):
+                    answers[qtext] = str(options[int(raw) - 1].get("label", ""))
+                else:
+                    answers[qtext] = raw
+        finally:
+            if sp is not None and getattr(sp, "_enabled", False):
+                sp.start("正在理解问题…")
+        return answers
 
 
 def _print_permissions(cfg: AgenticConfig, pipe: Any, say: Callable[[Any], None]) -> None:
@@ -1592,6 +1640,8 @@ def _interactive_loop(
                 pipe = factory(cfg)
                 if hasattr(pipe, "set_approval_handler"):
                     pipe.set_approval_handler(approval)
+                if hasattr(pipe, "set_ask_user_handler"):
+                    pipe.set_ask_user_handler(approval.ask_user)
             except Exception as exc:  # noqa: BLE001 - 保持终端可用
                 say(_color(f"[初始化失败] {exc}", _Ansi.RED))
                 say(_color("模型/依赖就绪后再次提问即可；/skills、/tables、/logs 等命令仍可用。",
@@ -1715,7 +1765,6 @@ def _interactive_loop(
                 "langsmith": cfg.langsmith.as_dict(),
                 "mcp": {
                     "enabled": cfg.mcp.enabled,
-                    "tool_prefix": cfg.mcp.tool_prefix,
                     "servers": [s.name for s in cfg.mcp.servers],
                     "tools": pipe.mcp.summary()["tools"] if pipe is not None and getattr(pipe, "mcp", None) else [],
                 },

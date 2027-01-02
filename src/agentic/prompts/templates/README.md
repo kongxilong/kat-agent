@@ -21,6 +21,7 @@
 | `memory_hint.md` | System Prompt 中的长期记忆检索提示 | `harness/disclosure.py` |
 | `disclosure_skill_notice.md` | `load_skill` 后注入 `system-reminder` 的引导语 | `harness/runtime.py` |
 | `disclosure_memory_notice.md` | `recall_memory` 召回记忆注入的引导语 | `harness/runtime.py` |
+| `web_fetch_extract.md` | WebFetch 按 prompt 从网页正文提取/总结信息（变量 `prompt` / `content`） | `harness/builtin_tools.py` |
 
 ## 约定
 

@@ -70,6 +70,9 @@ AGENTIC:
   # 同时加载 ~/.kat/KAT.md（用户级）与 <cwd>/KAT.md（项目级，后者优先）
   kat_md_enabled: true
   # kat_md_path: ~/.kat/KAT.md   # 显式指定单个 KAT.md 时覆盖默认发现
+  # Claude 风格内置工具（Read/Write/Edit/Glob/Grep/Bash/WebFetch/WebSearch/任务族/AskUserQuestion）
+  builtin_tools_enabled: true
+  # workspace: /path/to/project   # 文件/命令工具工作根目录；留空用进程当前目录（KAT_AGENTIC_WORKSPACE 可覆盖）
   # 运行日志：文本滚动日志 + JSONL 事件流；默认每个 session 一个目录
   # （~/.kat/logs/<session_id>/agentic.log, agentic_events.jsonl）
   # 每条事件带 session_id / conversation_id / request_id / run_id，可用 CLI logs 按层级过滤

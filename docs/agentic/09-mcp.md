@@ -6,7 +6,7 @@
 
 1. **MCP Server**：`MCPServer` 提供工具注册、发现与执行，遵循 MCP JSON-RPC 2.0 协议；
 2. **MCP Server 配置**：`conf.yaml` 的 `AGENTIC.mcp` 或环境变量声明 stdio / HTTP server；
-3. **Agentic Runtime 接入**：启动时连接 server、拉取 `tools/list`，以 `mcp_<tool_name>` 前缀注册为普通 Tool 传给模型；执行前剥离 `mcp_` 前缀，再向对应 MCP Server 发起 `tools/call`。
+3. **Agentic Runtime 接入**：启动时连接 server、拉取 `tools/list`，以远端原名（如 `echo`）注册为普通 Tool 传给模型；调用时向对应 MCP Server 发起 `tools/call`。（`mcp_` 前缀只是 Registry 内部注册键约定，不需要配置，也不对模型/CLI/权限规则暴露。）
 
 ---
 
@@ -34,7 +34,7 @@ src/agentic/mcp/
 ├── demo_server.py   # 演示 Server：add / echo / get_order / current_time
 ├── client.py        # StdioMCPClient / HttpMCPClient / InMemoryMCPClient
 ├── config.py        # MCPConfig / MCPServerConfig 解析与校验
-├── manager.py       # MCPManager：连接、tools/list、注册 mcp_<tool> 与关闭
+├── manager.py       # MCPManager：连接、tools/list、注册远端工具与关闭
 └── __init__.py
 ```
 
@@ -107,7 +107,6 @@ printf '%s\n' \
 AGENTIC:
   mcp:
     enabled: true             # 总开关（环境变量 KAT_AGENTIC_MCP_ENABLED=1 可覆盖）
-    tool_prefix: mcp_         # 工具统一前缀，默认 mcp_
     fail_fast: false          # true：任一 server 连接失败即抛错；默认单 server 失败降级
     servers:
       demo:
@@ -118,8 +117,7 @@ AGENTIC:
         cwd: ""               # 子进程工作目录，空则继承当前目录
         enabled: true
         timeout: 30           # 握手/工具调用超时（秒）
-        prefix: ""            # 可选：覆盖该 server 的前缀，空则用 tool_prefix
-        tool_allowlist: []    # 非空时只暴露列出的远端工具（原始名，不带 mcp_）
+        tool_allowlist: []    # 非空时只暴露列出的远端工具（远端原名）
         tool_denylist: []     # 屏蔽列出的远端工具
       remote:
         transport: http
@@ -132,7 +130,7 @@ AGENTIC:
 - 也支持 Claude Desktop 风格 `mcpServers` 键、`type: http` 别名；`servers` 可为 `{name: {...}}` 字典或 `[{"name": ...}]` 列表；
 - `command` 可写成完整命令行（如 `python -m src.agentic.mcp.demo_server`，自动拆分为 `command` + `args`）；
 - `command: python` 会映射到当前虚拟环境解释器，避免启动错 Python；相对路径（如 `.venv/bin/python`）不解引用 symlink，保护 venv 识别；
-- 环境变量覆盖：`KAT_AGENTIC_MCP_ENABLED`、`KAT_AGENTIC_MCP_TOOL_PREFIX`、`KAT_AGENTIC_MCP_SERVERS`（JSON 对象/列表，整体覆盖 `servers`）。
+- 环境变量覆盖：`KAT_AGENTIC_MCP_ENABLED`、`KAT_AGENTIC_MCP_SERVERS`（JSON 对象/列表，整体覆盖 `servers`）。
 
 查看配置与连接状态：
 
@@ -141,7 +139,7 @@ AGENTIC:
 .venv/bin/python -m src.agentic.cli mcp
 .venv/bin/python -m src.agentic.cli mcp --json
 
-# 实际握手并列出注册后的 mcp_<tool> 工具
+# 实际握手并列出已注册的远端工具
 .venv/bin/python -m src.agentic.cli mcp --connect
 ```
 
@@ -149,23 +147,23 @@ AGENTIC:
 
 ---
 
-## 4. Runtime 接入与调用前缀适配
+## 4. Runtime 接入与工具适配
 
 `AgentRuntime` 初始化时，若 `cfg.mcp.enabled` 为真且配置了 servers，会自动创建 `MCPManager`：
 
 1. 按配置启动 stdio 子进程或创建 HTTP 客户端，发送 `initialize` + `notifications/initialized`；
 2. 调 `tools/list`，按 `tool_allowlist` / `tool_denylist` 过滤；
-3. 每个远端工具 `tool_name` 以 **`mcp_<tool_name>`** 注册进统一的 `ToolRegistry`（`ToolSpec.mcp_client` / `mcp_tool_name` / `mcp_server` 记录来源）；
+3. 每个远端工具以**远端原名**暴露给模型并参与选择（`ToolSpec.mcp_client` / `mcp_tool_name` / `mcp_server` 记录来源；内部注册键沿用 `mcp_<tool_name>` 约定，仅内部使用，不对用户暴露）；
 4. 与本地 Tool 完全相同地参与：
    - `ToolRegistry.list_schemas()` → 传给 `llm.bind_tools()`；
    - `AgentRuntime._prepare()`：即使 skill 声明了其他工具，MCP 工具也会作为普通工具一并附加；
-   - 权限校验（`default / auto / plan / ask / deny` 与 allow/ask/deny 规则按 `mcp_xxx` 名字匹配）；
+   - 权限校验（`default / auto / plan / ask / deny` 与 allow/ask/deny 规则直接按远端工具名匹配，如 `echo`）；
    - 并发/顺序 `ToolNode`、超时、重试与 `tool_audit` 审计。
 5. **执行前适配**：`ToolRegistry._invoke()` 识别 MCP 工具后调用 `mcp_adapter()`：
-   - 取 `remote_tool_name`（优先 `spec.mcp_tool_name`，否则剥离开头 `mcp_`）；
+   - 取 `remote_tool_name`（优先 `spec.mcp_tool_name`，否则剥离开头内部前缀 `mcp_`）；
    - 调 `client.call_tool_text(remote_tool, arguments)` 向 MCP Server 发 `tools/call`；
    - 提取 `content` 文本返回给 LLM；`isError: true` 抛 `MCPToolError`（不重试）；
-   - `agent_io.jsonl` 的 `tool_before` / `tool_after` / `tool_error` 与事件流会带 `mcp=true`、`mcp_server`、`mcp_remote_tool`、`mcp_endpoint`，可核对"前缀剥离后真正调用了哪个远端工具"。
+   - `agent_io.jsonl` 的 `tool_before` / `tool_after` / `tool_error` 与事件流会带 `mcp=true`、`mcp_server`、`mcp_remote_tool`、`mcp_endpoint`，可核对真正调用了哪个远端工具。
 
 最小示例（不经过 Pipeline）：
 
@@ -177,12 +175,12 @@ registry = ToolRegistry(cfg)
 # MCP servers 已配置在 conf.yaml 且 cfg.mcp.enabled = True
 runtime = AgentRuntime(cfg, registry)
 try:
-    print(registry.mcp_tool_names())  # ['mcp_add', 'mcp_echo', 'mcp_get_order', 'mcp_current_time']
+    print(registry.mcp_tool_names())  # ['add', 'echo', 'get_order', 'current_time']
     print(runtime.stats()["mcp"])     # 连接状态与工具清单
-    result = runtime.run("用 mcp_add 计算 2 + 3")
+    result = runtime.run("用 add 计算 2 + 3")
     print(result.answer)
 finally:
-    runtime.close()                   # 关闭 MCP 子进程并注销 mcp_* 工具
+    runtime.close()                   # 关闭 MCP 子进程并注销已注册的远端工具
 ```
 
 其它入口：
@@ -197,8 +195,8 @@ finally:
   runtime = AgentRuntime(cfg, registry, mcp_manager=manager)
   ```
 
-- 旧签名 `registry.register_mcp(name, desc, endpoint)` 保留：执行时剥离 `mcp_` 前缀；无 `client` 且 endpoint 为 `http(s)://` 时按需建立 HTTP 客户端并握手，否则给出明确的 `NotImplementedError`。
-- 冲突处理：若 `mcp_<tool>` 与已有本地工具同名，会跳过该 MCP 工具并打 warning，不覆盖本地工具。
+- 旧签名 `registry.register_mcp(name, desc, endpoint)` 保留：`name` 可传远端原名或带内部约定的 `mcp_<name>`，对外名称始终是远端原名；无 `client` 且 endpoint 为 `http(s)://` 时按需建立 HTTP 客户端并握手，否则给出明确的 `NotImplementedError`。
+- 冲突处理：若远端工具名与已有本地工具或其他 MCP 工具重名，会跳过该 MCP 工具并打 warning，不覆盖已有工具。
 - 进程回收：`runtime.close()` / `pipeline.close()` 关闭 manager；manager 另注册 `atexit` 兜底，避免子进程泄漏。
 
 ---
@@ -209,4 +207,4 @@ finally:
 .venv/bin/python -m pytest -o addopts="" --basetemp=.pytest_tmp tests/test_mcp.py -q
 ```
 
-覆盖：MCP 协议（initialize / tools/list / tools/call / 错误码 / 通知 / batch）、stdio 与 HTTP 端到端、SSE 解析、配置解析与环境变量覆盖、`mcp_<tool>` 注册与 `mcp_` 前缀剥离、`isError` 不重试、前缀冲突与 allow/deny 过滤、权限规则、Runtime 把 MCP 工具传给模型并完成工具闭环、`enabled=false` 不连接、关闭回收、CLI `mcp` 与交互 `/mcp`。
+覆盖：MCP 协议（initialize / tools/list / tools/call / 错误码 / 通知 / batch）、stdio 与 HTTP 端到端、SSE 解析、配置解析与环境变量覆盖、远端原名注册与内部前缀适配、`isError` 不重试、重名冲突与 allow/deny 过滤、权限规则（按远端原名）、Runtime 把 MCP 工具传给模型并完成工具闭环、`enabled=false` 不连接、关闭回收、CLI `mcp` 与交互 `/mcp`。

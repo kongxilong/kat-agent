@@ -270,8 +270,10 @@ def register_self_tools(
         """
         tools: list[dict[str, Any]] = []
         registry_tools = getattr(registry, "_tools", {}) or {}
-        for name in sorted(registry_tools):
-            spec = registry_tools[name]
+        for spec in registry_tools.values():
+            name = str(getattr(spec, "exposed_name", None) or getattr(spec, "name", "") or "")
+            if not name:
+                continue
             params = getattr(spec, "parameters", None) or {}
             props = params.get("properties") if isinstance(params, dict) else None
             item: dict[str, Any] = {
@@ -290,6 +292,7 @@ def register_self_tools(
                 except Exception:  # noqa: BLE001 - 权限信息只是辅助展示
                     pass
             tools.append(item)
+        tools.sort(key=lambda t: t["name"])
         return {
             "ok": True,
             "count": len(tools),

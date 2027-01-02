@@ -50,8 +50,8 @@ LLM 返回 tool_calls（可能多个）
 | `ask` | 无 | `*` | 无 | 所有工具调用都要确认 |
 | `deny` | 无 | 无 | `*` | 拒绝一切工具调用 |
 
-只读工具（`_READ_ONLY_TOOLS`）：`knowledge_search`、`crag_reflect`、`query_order`、`load_skill`、`recall_memory`，以及 Agent 自省工具 `agent_docs`、`list_tools`、`list_skills`、`agent_status`（均不修改任何状态，永不触发审批；详见 [08 · 扩展 Skills / Tools](08-harness-and-extensions.md)）。
-非只读（`_WRITE_TOOLS` 语义上的写操作）：`knowledge_ingest`、`create_ticket`、以及所有 `mcp_<tool>` 与自定义工具。
+只读工具（`_READ_ONLY_TOOLS`）：`knowledge_search`、`crag_reflect`、`query_order`、`load_skill`、`recall_memory`，Agent 自省工具 `agent_docs`、`list_tools`、`list_skills`、`agent_status`，以及 Claude 风格内置工具中的只读项 `Read`、`Glob`、`Grep`、`TaskCreate`、`TaskGet`、`TaskList`、`TaskUpdate`、`TodoWrite`、`AskUserQuestion`（均不修改任何状态，永不触发审批；详见 [08 · 扩展 Skills / Tools](08-harness-and-extensions.md) 与 [10 · 内置工具](10-builtin-tools.md)）。
+非只读（`_WRITE_TOOLS` 语义上的写操作）：`knowledge_ingest`、`create_ticket`、内置工具中的 `Write`、`Edit`、`Bash`、`WebFetch`、`WebSearch`、所有 MCP 远端工具与自定义工具。
 
 ## 3. 规则优先级
 
@@ -130,7 +130,7 @@ AGENTIC:
 
 - `query_order`、`knowledge_search`、`crag_reflect`：自动放行，不打断；
 - `create_ticket`：`ask` → 触发审批（交互终端下弹出 `[工具审批]`）；
-- 开启 MCP 后的 `mcp_*`、另行绑定的 `knowledge_ingest`、自定义工具：`ask`。
+- 开启 MCP 后的远端工具（按远端原名匹配）、另行绑定的 `knowledge_ingest`、自定义工具：`ask`。
 
 ## 6. 终端交互示例
 
@@ -284,4 +284,4 @@ KAT_AGENTIC_LLM_FALLBACK_MODEL='{}' KAT_AGENTIC_BASE_URL="" KAT_AGENTIC_API_KEY=
 - **`conf.yaml` 默认未开启权限**：本地 `conf.yaml` 若没有 `AGENTIC.permissions` 节，程序化调用中 `enabled=False`，所有工具直接放行；交互终端会强制开启。
 - **`allow_always` 是按工具名生效的会话级记忆**，不是永久配置；重启或 `/permissions reset` 后需要重新审批。
 - **审批只作用于工具执行前**：它不改变知识检索的部门/文档 ACL 过滤（那是 `knowledge/offline.py` 与 `hybrid` 检索的独立权限校验）。
-- **MCP 工具**：以 `mcp_<tool>` 完整名参与规则匹配（如 `ask: [mcp_*]`），详见 [09 · MCP](09-mcp.md)。
+- **MCP 工具**：直接以远端工具名参与规则匹配（如 `ask: [echo]`），详见 [09 · MCP](09-mcp.md)。
